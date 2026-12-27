@@ -3,6 +3,7 @@
 #include <libqalculate/qalculate.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <ctime>
 #include <filesystem>
@@ -12,8 +13,11 @@
 #include <mutex>
 #include <regex>
 #include <set>
+#include <spawn.h>
 #include <sstream>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 using std::string;
 using std::vector;
@@ -41,14 +45,16 @@ const char *const example_sheet =
 // ---- Evaluating ----
 
 static std::mutex mutex; // guards everything down to `sheet_names`
-static std::condition_variable wake;
+static std::condition_variable wake, answered;
 static string pending_text;
 static bool has_pending = false, rates_fetched = false;
-static vector<string> results;
+static vector<string> results; // as shown
+static vector<string> values;  // completed lines, as written into a sheet: 255 rather than FF
+static std::set<string> math_words, unit_prefixes; // for spotting prose without calling Calculator on the UI thread
 static vector<string> names;      // of functions, variables and units, for completion
 static vector<string> sheet_names; // assigned in the sheet itself
 
-static string decimal_point, group_separator; // from the locale
+static string decimal_point, group_separator; // from the locale, set before the engine thread starts
 
 static bool is_letter(unsigned char c) { return isalpha(c) || c == '_' || c >= 0x80; }
 
@@ -56,17 +62,37 @@ static void replace_all(string &s, const string &from, const string &to) {
 	for (size_t i = 0; (i = s.find(from, i)) != string::npos; i += to.size()) s.replace(i, from.size(), to);
 }
 
-// "1,250.50" -> "1250.50" (or "1.250,50" -> "1250,50"), but leaves the
-// arguments of max(100,200) alone.
+static string without_comment(const string &s) { return s.substr(0, std::min(s.find("//"), s.find('#'))); }
+
+static string lowercase(string s) {
+	std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return tolower(c); });
+	return s;
+}
+
+static bool takes_several(const string &s, size_t end) {
+	while (end && isspace((unsigned char)s[end - 1])) end--;
+	size_t start = end;
+	while (start && (is_letter(s[start - 1]) || isdigit((unsigned char)s[start - 1]))) start--;
+	while (start < end && isdigit((unsigned char)s[start])) start++; // 2max(
+	if (start == end) return false;
+	MathFunction *function = CALCULATOR->getActiveFunction(s.substr(start, end - start));
+	if (!function) return false;
+	if (function->maxargs() != 1) return true;
+	Argument *argument = function->getArgumentDefinition(1); // max(1,2) takes one vector
+	return argument && (argument->type() == ARGUMENT_TYPE_VECTOR || argument->type() == ARGUMENT_TYPE_MATRIX);
+}
+
+// "1,250.50" -> "1250.50" (or "1.250,50" -> "1250,50"), but leaves commas that
+// separate items alone, as in max(100,200) and [100,200].
 static string strip_thousands(const string &s) {
 	string out;
-	vector<bool> in_call;
+	vector<bool> in_list;
 	for (size_t i = 0; i < s.size(); i++) {
-		if (s[i] == '(') in_call.push_back(i > 0 && (is_letter(s[i - 1]) || isdigit(s[i - 1])));
-		if (s[i] == ')' && !in_call.empty()) in_call.pop_back();
+		if (s[i] == '(' || s[i] == '[') in_list.push_back(group_separator == "," && (s[i] == '[' || takes_several(s, i)));
+		if ((s[i] == ')' || s[i] == ']') && !in_list.empty()) in_list.pop_back();
 		auto digit = [&](size_t j) { return j < s.size() && isdigit((unsigned char)s[j]); };
 		bool grouped = s.compare(i, group_separator.size(), group_separator) == 0 && i > 0 && digit(i - 1) && digit(i + 1) && digit(i + 2) && digit(i + 3) && !digit(i + 4);
-		if (grouped && std::find(in_call.begin(), in_call.end(), true) == in_call.end()) continue;
+		if (grouped && (in_list.empty() || !in_list.back())) continue;
 		out += s[i];
 	}
 	return out;
@@ -74,9 +100,8 @@ static string strip_thousands(const string &s) {
 
 // Rewrites what people type into what libqalculate reads.
 static string normalize(string s) {
-	size_t comment = std::min(s.find("//"), s.find('#'));
-	if (comment != string::npos) s.resize(comment);
-	if (group_separator.size() == 1) s = strip_thousands(s);
+	s = without_comment(s);
+	if (group_separator.size() == 1 && s.find(group_separator) != string::npos) s = strip_thousands(s);
 	replace_all(s, "$", " USD ");
 	replace_all(s, "€", " EUR ");
 	replace_all(s, "£", " GBP ");
@@ -86,17 +111,18 @@ static string normalize(string s) {
 	// "in" is a conversion before a word ("miles in km") and inches elsewhere ("5 in to cm").
 	static const std::regex in(R"(\s+in\s+(?!(?:to|in)\b)(?=[A-Za-z]))");
 	s = std::regex_replace(s, in, " to ");
-	// Bare F and C are farads and coulombs unless one converts to the other.
-	static const std::regex degrees(R"(([\d.])\s*(?:°\s*)?([FC])\s+to\s+(?:°\s*)?([FC])\s*$)");
-	s = std::regex_replace(s, degrees, "$1 o$2 to o$3");
+	// Bare F and C are farads and coulombs unless one converts to another temperature.
+	static const std::regex degrees(R"(([\d.])\s*(?:°\s*)?([FCK])\s+to\s+(?:°\s*)?([FCK])\s*$)");
+	if (std::smatch match; std::regex_search(s, match, degrees)) {
+		auto unit = [&](int i) { return match[i] == "K" ? "K" : "o" + match.str(i); };
+		s = match.prefix().str() + match.str(1) + " " + unit(2) + " to " + unit(3);
+	}
 	size_t start = s.find_first_not_of(" \t\r"), end = s.find_last_not_of(" \t\r");
 	return start == string::npos ? "" : s.substr(start, end - start + 1);
 }
 
-static bool is_known(const string &word) {
-	static const std::set<string> extra = {"to", "and", "or", "xor", "not", "mod", "rem", "per", "plus", "minus", "times",
-	                                         "Wh", "kWh", "MWh", "GWh"};
-	if (extra.count(word) || CALCULATOR->getActiveExpressionItem(word)) return true;
+static bool is_known(const string &word, size_t) {
+	if (CALCULATOR->getActiveExpressionItem(word)) return true;
 	for (Prefix *prefix : CALCULATOR->prefixes)
 		for (size_t i = 1; i <= prefix->countNames(); i++) {
 			const string &name = prefix->getName(i).name;
@@ -107,7 +133,9 @@ static bool is_known(const string &word) {
 
 // libqalculate reads any text as a product of one-letter units, so "Have fun"
 // has an answer. A line counts as math only when every word in it means something.
-static bool is_math(const string &s) {
+static bool is_math(const string &s, const auto &known) {
+	static const std::set<string> extra = {"to", "and", "or", "xor", "not", "mod", "rem", "per", "plus", "minus", "times",
+	                                       "Wh", "kWh", "MWh", "GWh"};
 	for (size_t i = 0; i < s.size();) {
 		if (s[i] == '"' && s.find('"', i + 1) != string::npos) {
 			i = s.find('"', i + 1) + 1;
@@ -121,13 +149,14 @@ static bool is_math(const string &s) {
 				if (e < s.size() && isdigit((unsigned char)s[e]))
 					for (i = e; i < s.size() && isdigit((unsigned char)s[i]);) i++;
 			}
-		} else if (isalpha((unsigned char)s[i])) {
+		} else if (isalpha((unsigned char)s[i]) || s[i] == '_') {
 			size_t start = i;
 			while (i < s.size() && (is_letter(s[i]) || isdigit((unsigned char)s[i]))) i++;
 			string word = s.substr(start, i - start);
-			if (is_known(word)) continue;
+			if (extra.count(word) || known(word, start)) continue;
+			if (!isdigit((unsigned char)word.back())) return false;
 			while (isdigit((unsigned char)word.back())) word.pop_back(); // m2
-			if (word == "line" || word == "ans" || !is_known(word)) return false;
+			if (word == "line" || word == "ans" || !known(word, start)) return false;
 		} else {
 			i++;
 		}
@@ -167,16 +196,28 @@ static void define(std::map<string, KnownVariable *> &defined, const string &nam
 	CALCULATOR->clearMessages();
 }
 
+static const std::regex format(R"(\s*(hex\w*|bin\w*|oct\w*|dec\w*|duo\w*|roman|sexa\w*|time|unicode|utc|gmt|cet|fp\d+|fraction|factors|base\s.*|sci\w*)\s*)", std::regex::icase);
+
+// Strip display instructions without changing the offsets of references.
+static string without_format(string s) {
+	for (const char *separator : {" to ", " in "}) {
+		size_t at = s.rfind(separator);
+		if (at != string::npos && std::regex_match(s.substr(at + 4), format)) s.resize(at);
+	}
+	return s;
+}
+
 // Returns the text to show for one line. `answer` receives the exact value, so
-// later lines do not work from a rounded one.
-static string evaluate_line(const string &expression, const EvaluationOptions &eo, MathStructure &answer) {
+// later lines do not work from a rounded one, and `written` the text that means
+// the same in a sheet.
+static string evaluate_line(const string &expression, const EvaluationOptions &eo, MathStructure &answer, string &written) {
 	string target, value = expression;
 	size_t to = expression.rfind(" to ");
 	if (to != string::npos) {
 		value = expression.substr(0, to);
 		target = expression.substr(to + 4);
 	}
-	if (!is_math(value)) return "";
+	if (!is_math(value, is_known)) return "";
 
 	CALCULATOR->startControl(1000);
 	answer = CALCULATOR->calculate(CALCULATOR->unlocalizeExpression(value, eo.parse_options), eo);
@@ -186,16 +227,15 @@ static string evaluate_line(const string &expression, const EvaluationOptions &e
 	if (failed() || timed_out || answer.isAborted()) return "";
 
 	// Targets such as "hex" change how a number is written, not its value.
-	static const std::regex format(R"(\s*(hex\w*|bin\w*|oct\w*|dec\w*|duo\w*|roman|sexa\w*|time|unicode|utc|gmt|cet|fp\d+|fraction|factors|base\s.*|sci\w*)\s*)");
-	static const std::regex kept(R"((?:^|[^A-Za-z])(cm|kWh)\b)");
+	static const std::regex kept(R"((?:^|[^A-Za-z_])(cm|kWh)\b)");
 	bool is_format = std::regex_match(target, format);
 	if (!target.empty() && !is_format) {
-		if (!is_math(target)) return "";
+		if (!is_math(target, is_known)) return "";
 		EvaluationOptions single = eo; // 11.02 lb, not 11 lb + 0.37 oz
 		single.mixed_units_conversion = MIXED_UNITS_CONVERSION_NONE;
 		answer = CALCULATOR->convert(answer, target, single);
 		if (failed()) return "";
-	} else if (std::smatch unit; !has_currency(answer) && value.find('/') == string::npos && std::regex_search(value, unit, kept)) {
+	} else if (std::smatch unit; !has_currency(answer) && value.find('/') == string::npos && std::regex_search(value, unit, kept) && !CALCULATOR->getActiveVariable(unit[1])) {
 		// libqalculate would show 5 cm as 50 mm and 12 kWh as 43.2 MJ.
 		answer = CALCULATOR->convert(answer, unit[1], eo);
 		CALCULATOR->clearMessages();
@@ -216,49 +256,69 @@ static string evaluate_line(const string &expression, const EvaluationOptions &e
 	po.exp_display = EXP_POWER_OF_10;
 	po.decimalpoint_sign = decimal_point;
 
-	string text;
+	MathStructure shown(answer);
+	shown.format(po);
+	shown.removeDefaultAngleUnit(eo);
+	auto plain = [&](string s) { // copied results should paste as plain text anywhere
+		replace_all(s, "−", "-");
+		replace_all(s, "\u00a0", " ");
+		if (!po.use_min_decimals || s.find('^') == string::npos) return s;
+		static const std::regex exponent(R"((\^-?\d+)[.,]00\b)"); // the cents of $^-1.00
+		return std::regex_replace(s, exponent, "$1");
+	};
+	written = plain(shown.print(po));
+	string text = written;
 	if (is_format) {
 		std::map<string, KnownVariable *> scratch;
 		define(scratch, "reckon_value", answer);
-		text = CALCULATOR->calculateAndPrint("reckon_value to " + target, 1000, eo, po);
+		text = plain(CALCULATOR->calculateAndPrint("reckon_value to " + lowercase(target), 1000, eo, po));
 		scratch["reckon_value"]->destroy();
-	} else {
-		MathStructure shown(answer);
-		shown.format(po);
-		shown.removeDefaultAngleUnit(eo);
-		text = shown.print(po);
 	}
 	if (failed()) return "";
-	replace_all(text, "−", "-"); // copied results should paste as plain text anywhere
-	replace_all(text, "\u00a0", " ");
 	if (text.size() > 1 && text.front() == '"' && text.back() == '"') text = text.substr(1, text.size() - 2); // dates
 	return text;
 }
 
 static void load_names() {
 	vector<string> found;
+	std::set<string> words, prefixes;
 	auto add = [&](ExpressionItem *item) {
-		if (item->isActive() && !item->isHidden()) found.push_back(item->referenceName());
+		if (!item->isActive()) return;
+		if (!item->isHidden()) found.push_back(item->referenceName());
+		for (size_t i = 1; i <= item->countNames(); i++) {
+			const auto &name = item->getName(i);
+			words.insert(name.case_sensitive ? name.name : lowercase(name.name));
+		}
 	};
 	for (auto *f : CALCULATOR->functions) add(f);
 	for (auto *v : CALCULATOR->variables) add(v);
 	for (auto *u : CALCULATOR->units) add(u);
+	for (auto *prefix : CALCULATOR->prefixes)
+		for (size_t i = 1; i <= prefix->countNames(); i++) prefixes.insert(prefix->getName(i).name);
 	std::sort(found.begin(), found.end(), [](const string &a, const string &b) {
 		return a.size() != b.size() ? a.size() < b.size() : a < b;
 	});
 	found.erase(std::unique(found.begin(), found.end()), found.end());
 	std::lock_guard lock(mutex);
-	names = found;
+	names = std::move(found);
+	math_words = std::move(words);
+	unit_prefixes = std::move(prefixes);
 }
 
-static const std::regex assignment(R"(([A-Za-z_]\w*)\s*:?=(?!=)\s*(.+))");
+static const std::regex assignment(R"(\s*([A-Za-z_]\w*)\s*:?=(?!=)\s*(\S.*))");
 
-static void run(std::function<void()> changed) {
-	lconv *locale = localeconv(); // read first, because Calculator resets LC_NUMERIC
-	decimal_point = locale->decimal_point;
-	group_separator = locale->thousands_sep;
-	string grouping = locale->grouping;
-	new Calculator();
+extern char **environ;
+static char fetch_rates[] = "--fetch-exchange-rates";
+
+// Read the name without normalizing the expression on each keystroke.
+static string assigned_name(const string &line) {
+	if (line.find('=') == string::npos) return "";
+	string expression = without_comment(line);
+	std::smatch match;
+	return std::regex_match(expression, match, assignment) ? match.str(1) : "";
+}
+
+static void run(std::function<void()> changed, string program, string grouping) {
 	CALCULATOR->local_digit_group_separator = group_separator; // it reads these too late on macOS
 	CALCULATOR->local_digit_group_format = grouping;
 	CALCULATOR->loadExchangeRates();
@@ -294,16 +354,15 @@ static void run(std::function<void()> changed) {
 
 		std::istringstream lines(text);
 		string line;
-		bool superseded = false;
-		for (size_t i = 0; !superseded && std::getline(lines, line); i++) {
-			string expression = normalize(line), name, shown;
+		for (size_t i = 0; std::getline(lines, line); i++) {
+			string expression = normalize(line), name, shown, written;
 			std::smatch match;
 			if (std::regex_match(expression, match, assignment) && CALCULATOR->variableNameIsValid(match.str(1))) {
 				name = match[1];
 				expression = match.str(2);
 			}
 			MathStructure answer;
-			if (!expression.empty()) shown = evaluate_line(expression, eo, answer);
+			if (!expression.empty()) shown = evaluate_line(expression, eo, answer, written);
 			if (!shown.empty()) {
 				define(defined, "line" + std::to_string(i + 1), answer);
 				define(defined, "ans", answer); // the answer above, as in nascTUI
@@ -312,10 +371,12 @@ static void run(std::function<void()> changed) {
 			bool notify;
 			{
 				std::lock_guard lock(mutex);
-				if (results.size() <= i) results.resize(i + 1);
+				if (has_pending) break; // never publish a line from the previous sheet
 				notify = results[i] != shown;
 				results[i] = shown;
-				superseded = has_pending;
+				if (i == values.size()) values.emplace_back();
+				values[i] = shown.empty() ? "" : written;
+				answered.notify_one();
 			}
 			if (notify) changed();
 		}
@@ -328,8 +389,15 @@ static void run(std::function<void()> changed) {
 		if (!checked_rates && CALCULATOR->exchangeRatesUsed()) {
 			checked_rates = true;
 			if (!CALCULATOR->checkExchangeRatesDate(1, true, false, CALCULATOR->exchangeRatesUsed()))
-				std::thread([] {
-					if (!CALCULATOR->fetchExchangeRates(15)) return;
+				std::thread([program]() mutable {
+					// In its own process, because a Calculator cannot fetch and calculate at once.
+					char *argv[] = {program.data(), fetch_rates, nullptr};
+					pid_t child;
+					int status;
+					if (posix_spawnp(&child, argv[0], nullptr, nullptr, argv, environ) != 0) return;
+					while (waitpid(child, &status, 0) < 0)
+						if (errno != EINTR) return;
+					if (status != 0) return;
 					std::lock_guard lock(mutex);
 					rates_fetched = true;
 					wake.notify_one();
@@ -339,12 +407,24 @@ static void run(std::function<void()> changed) {
 	}
 }
 
-void engine_start(std::function<void()> changed) { std::thread(run, changed).detach(); }
+void engine_start(char **argv, std::function<void()> changed) {
+	lconv *locale = localeconv();
+	decimal_point = locale->decimal_point;
+	group_separator = locale->thousands_sep;
+	string grouping = locale->grouping;
+	new Calculator(); // resets LC_NUMERIC, so do this before the UI and engine run concurrently
+	if (argv[1] && !strcmp(argv[1], fetch_rates)) _exit(!CALCULATOR->fetchExchangeRates(15));
+	std::thread(run, changed, string(argv[0]), grouping).detach();
+}
 
 void engine_evaluate(string text) {
 	std::lock_guard lock(mutex);
-	results.resize(std::count(text.begin(), text.end(), '\n') + 1);
-	pending_text = std::move(text) + "\n";
+	text += '\n';
+	// Earlier answers are still safe to insert if their entire input is unchanged.
+	auto same = std::mismatch(text.begin(), text.end(), pending_text.begin(), pending_text.end()).first;
+	values.resize(std::min(values.size(), (size_t)std::count(text.begin(), same, '\n')));
+	results.resize(std::count(text.begin(), text.end(), '\n'));
+	pending_text = std::move(text);
 	has_pending = true;
 	wake.notify_one();
 }
@@ -378,18 +458,28 @@ static vector<string> split_lines(const string &text) {
 }
 
 vector<Reference> find_references(const string &text) {
-	auto is_word = [](unsigned char c) { return isalnum(c) || c == '_'; };
 	vector<Reference> found;
+	if (text.find("line") == string::npos) return found;
 	vector<string> lines = split_lines(text);
+	std::set<string> assigned;
 	for (size_t line = 0; line < lines.size(); line++) {
-		const string &s = lines[line];
-		for (size_t at = 0; (at = s.find("line", at)) != string::npos; at += 4) {
-			size_t end = at + 4;
-			while (end < s.size() && isdigit((unsigned char)s[end])) end++;
-			size_t digits = end - at - 4;
-			if (digits == 0 || digits > 6 || s[at + 4] == '0' || (at > 0 && is_word(s[at - 1])) || (end < s.size() && is_word(s[end]))) continue;
-			found.push_back({line, at, end - at, std::stoul(s.substr(at + 4, digits)) - 1});
-		}
+		if (string name = assigned_name(lines[line]); !name.empty()) assigned.insert(name);
+		if (lines[line].find("line") == string::npos) continue;
+		const string s = without_format(without_comment(lines[line]));
+		size_t before = found.size();
+		auto known = [&](const string &word, size_t at) {
+			if (word.starts_with("line") && word.size() > 4 && word.size() <= 10 && word[4] != '0' && word.find_first_not_of("0123456789", 4) == string::npos) {
+				if (!at || !isdigit((unsigned char)s[at - 1])) found.push_back({line, at, word.size(), std::stoul(word.substr(4)) - 1});
+				return true;
+			}
+			if (assigned.count(word) || word == "ans" || word == "in" || word == "of") return true;
+			std::lock_guard lock(mutex);
+			if (math_words.count(word) || math_words.count(lowercase(word))) return true;
+			for (const string &prefix : unit_prefixes)
+				if (word.starts_with(prefix) && math_words.count(word.substr(prefix.size()))) return true;
+			return false;
+		};
+		if (!is_math(s, known)) found.resize(before); // leave mentions in prose alone
 	}
 	return found;
 }
@@ -398,11 +488,9 @@ string reference_to(const string &text, size_t target, size_t from) {
 	vector<string> lines = split_lines(text);
 	string name;
 	for (size_t line = target; line < from && line < lines.size(); line++) {
-		string expression = normalize(lines[line]);
-		std::smatch match;
-		if (!std::regex_match(expression, match, assignment)) continue;
-		if (line == target) name = match[1];
-		else if (match[1] == name) name.clear(); // it means something else by now
+		string assigned = assigned_name(lines[line]);
+		if (line == target) name = assigned;
+		else if (assigned == name) name.clear(); // it means something else by now
 	}
 	return name.empty() ? "line" + std::to_string(target + 1) : name;
 }
@@ -414,9 +502,8 @@ string suggest_variable(const string &text, size_t line, const string &before) {
 	string prefix = match[1];
 	vector<string> lines = split_lines(text), answers = engine_results();
 	for (size_t i = std::min({line, lines.size(), answers.size()}); i-- > 0;) { // the nearest one first
-		string expression = normalize(lines[i]);
-		if (answers[i].empty() || !std::regex_match(expression, match, assignment)) continue;
-		string name = match[1];
+		if (answers[i].empty()) continue;
+		string name = assigned_name(lines[i]);
 		if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) return name.substr(prefix.size());
 	}
 	return "";
@@ -440,8 +527,10 @@ void track_edit(vector<int> &origins, size_t first, size_t last, bool from_line_
 	origins.insert(origins.begin() + first, lines.begin(), lines.end());
 }
 
-vector<std::pair<Reference, string>> moved_references(const string &text, const vector<int> &origins, const vector<string> &results) {
+vector<std::pair<Reference, string>> moved_references(const string &text, const vector<int> &origins) {
 	vector<std::pair<Reference, string>> moved;
+	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+	vector<string> previous;
 	for (const Reference &reference : find_references(text)) {
 		int target = reference.target, line = reference.line < origins.size() ? origins[reference.line] : -1;
 		if (target >= line) continue; // the line is new, or this never referred to anything
@@ -449,11 +538,23 @@ vector<std::pair<Reference, string>> moved_references(const string &text, const 
 		string replacement;
 		if (now != origins.end()) {
 			replacement = "line" + std::to_string(now - origins.begin() + 1);
-		} else if (target < (int)results.size() && !results[target].empty()) {
-			replacement = results[target]; // its line is gone, so keep the answer
-			if (replacement[0] == '-' || replacement.find_first_of("+/^") != string::npos) replacement = "(" + replacement + ")";
 		} else {
-			replacement = "line"; // means nothing, rather than whichever line has that number now
+			std::unique_lock lock(mutex);
+			if (answered.wait_until(lock, deadline, [&] { return reference.target < values.size(); })) {
+				replacement = values[target];
+			} else {
+				// Don't stall editing on a slow calculation. Keep the input rather than
+				// an old answer, or a reference to whoever now has that line number.
+				if (previous.empty()) previous = split_lines(pending_text);
+				if (reference.target >= previous.size()) continue;
+				lock.unlock();
+				replacement = without_format(without_comment(previous[target]));
+				if (std::smatch match; std::regex_match(replacement, match, assignment)) replacement = match.str(2);
+				replacement.erase(0, replacement.find_first_not_of(" \t\r"));
+				replacement.resize(replacement.find_last_not_of(" \t\r") + 1);
+			}
+			if (replacement.empty()) replacement = "undefined";
+			if (replacement.find_first_not_of("0123456789.") != string::npos) replacement = "(" + replacement + ")";
 		}
 		if (now == origins.end() || now - origins.begin() != target) moved.emplace_back(reference, replacement);
 	}
@@ -505,16 +606,18 @@ bool sheet_save(const string &name, const string &text) {
 
 bool sheet_rename(const string &from, const string &to) {
 	std::error_code error;
-	if (to.empty() || fs::exists(sheet_path(to), error)) return false;
+	if (to.empty()) return false;
+	// On a Mac "Budget" exists when "budget" does, but only as the same file.
+	if (fs::exists(sheet_path(to), error) && !fs::equivalent(sheet_path(from), sheet_path(to), error)) return false;
 	if (!fs::exists(sheet_path(from), error)) return true; // not saved yet
 	fs::rename(sheet_path(from), sheet_path(to), error);
 	return !error;
 }
 
 string sheet_unique_name(const string &base) {
-	string name = base;
+	string start = sheet_clean_name(base), name = start; // " copy" may have made it too long
 	std::error_code error;
-	for (int i = 2; fs::exists(sheet_path(name), error); i++) name = base + " " + std::to_string(i);
+	for (int i = 2; fs::exists(sheet_path(name), error); i++) name = start + " " + std::to_string(i);
 	return name;
 }
 
@@ -527,6 +630,12 @@ string sheet_new_name() {
 
 string sheet_clean_name(string name) {
 	name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) { return c < ' ' || c == '/' || c == ':'; }), name.end());
-	size_t start = name.find_first_not_of(" ."), end = name.find_last_not_of(' ');
-	return start == string::npos ? "" : name.substr(start, std::min<size_t>(end - start + 1, 200));
+	name.erase(0, name.find_first_not_of(" ."));
+	if (name.size() > 200) {
+		size_t end = 200;
+		while ((name[end] & 0xC0) == 0x80) end--; // not in the middle of a character
+		name.resize(end);
+	}
+	name.resize(name.find_last_not_of(' ') + 1);
+	return name;
 }

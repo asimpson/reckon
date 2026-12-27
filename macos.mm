@@ -31,8 +31,8 @@ struct Token {
 	std::vector<Token> tokens;
 	string suggestion; // the rest of the name being typed, drawn after the cursor
 	BOOL editing; // the text is changing, so tokens are out of date
+	BOOL skippedGlyphs;
 	std::vector<int> origins;
-	std::vector<string> resultsBefore;
 }
 
 - (CGFloat)resultsWidth { return MAX(120, MIN(420, NSWidth(self.bounds) * 0.4)); }
@@ -99,7 +99,7 @@ struct Token {
 	NSRange at = self.selectedRange;
 	NSString *text = self.string;
 	suggestion.clear();
-	if (at.length == 0 && !self.hasMarkedText && (at.location == text.length || [text characterAtIndex:at.location] == '\n')) {
+	if (at.length == 0 && at.location <= text.length && !self.hasMarkedText && (at.location == text.length || [text characterAtIndex:at.location] == '\n')) {
 		NSUInteger start = [text lineRangeForRange:at].location;
 		suggestion = suggest_variable(text.UTF8String, [self lineOf:start], [text substringWithRange:NSMakeRange(start, at.location - start)].UTF8String);
 	}
@@ -107,6 +107,7 @@ struct Token {
 }
 
 - (void)updateTokens {
+	if (editing) return;
 	string text = self.string.UTF8String;
 	std::vector<string> results = engine_results();
 	std::vector<Token> found;
@@ -116,9 +117,9 @@ struct Token {
 		CGFloat width = [ns(answer) sizeWithAttributes:@{NSFontAttributeName : self.font}].width;
 		found.push_back({[self rangeOf:reference in:text], answer, MIN(ceil(width) + 14, 220)});
 	}
-	editing = NO;
 	[self updateSuggestion];
-	if (found == tokens) return;
+	if (!skippedGlyphs && found == tokens) return;
+	skippedGlyphs = NO;
 	tokens = found;
 	NSRange all = NSMakeRange(0, self.string.length);
 	[self.layoutManager invalidateGlyphsForCharacterRange:all changeInLength:0 actualCharacterRange:nil];
@@ -126,14 +127,19 @@ struct Token {
 }
 
 - (const Token *)tokenAt:(NSUInteger)character {
+	if (editing) return nullptr;
 	for (const Token &token : tokens)
-		if (NSLocationInRange(character, token.range)) return &token;
+		if (NSLocationInRange(character, token.range) && NSMaxRange(token.range) <= self.string.length) return &token;
 	return nullptr;
 }
 
 // A token's first character becomes a space as wide as the token; the rest take no room.
 - (NSUInteger)layoutManager:(NSLayoutManager *)layout shouldGenerateGlyphs:(const CGGlyph *)glyphs properties:(const NSGlyphProperty *)properties characterIndexes:(const NSUInteger *)characters font:(NSFont *)font forGlyphRange:(NSRange)range {
 	if (tokens.empty()) return 0;
+	if (editing) {
+		skippedGlyphs = YES; // regenerate even if the same token ends up at the same offset
+		return 0;
+	}
 	std::vector<NSGlyphProperty> changed(properties, properties + range.length);
 	for (NSUInteger i = 0; i < range.length; i++)
 		if (const Token *token = [self tokenAt:characters[i]]) changed[i] = characters[i] == token->range.location ? NSGlyphPropertyControlCharacter : NSGlyphPropertyNull;
@@ -152,15 +158,18 @@ struct Token {
 
 - (void)drawRect:(NSRect)dirty {
 	[super drawRect:dirty];
+	if (editing) return; // updateTokens draws again once they match the text
 	NSLayoutManager *layout = self.layoutManager;
-	if (!suggestion.empty()) {
-		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:self.selectedRange.location - 1];
+	NSUInteger at = self.selectedRange.location, length = self.string.length;
+	if (!suggestion.empty() && at > 0 && at <= length) {
+		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:at - 1];
 		NSRect typed = [layout boundingRectForGlyphRange:NSMakeRange(glyph, 1) inTextContainer:self.textContainer];
 		CGFloat x = self.textContainerOrigin.x + NSMaxX(typed);
 		[self drawText:ns(suggestion) in:NSMakeRect(x, self.textContainerOrigin.y + NSMinY(typed), NSWidth(self.bounds) - self.resultsWidth - x, NSHeight(typed)) align:NSTextAlignmentLeft color:NSColor.tertiaryLabelColor];
 	}
 	CGFloat height = ceil([layout defaultLineHeightForFont:self.font]);
 	for (const Token &token : tokens) {
+		if (NSMaxRange(token.range) > length) continue;
 		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:token.range.location];
 		NSRect line = [layout lineFragmentRectForGlyphAtIndex:glyph effectiveRange:nil];
 		CGFloat x = self.textContainerOrigin.x + NSMinX(line) + [layout locationForGlyphAtIndex:glyph].x;
@@ -176,7 +185,7 @@ struct Token {
 - (NSUInteger)besideToken:(NSUInteger)at from:(NSUInteger)last {
 	const Token *token = [self tokenAt:at];
 	if (!token || at == token->range.location) return at;
-	return last == NSMaxRange(token->range) ? token->range.location : NSMaxRange(token->range);
+	return last <= token->range.location ? NSMaxRange(token->range) : token->range.location;
 }
 
 - (void)setSelectedRanges:(NSArray<NSValue *> *)ranges affinity:(NSSelectionAffinity)affinity stillSelecting:(BOOL)selecting {
@@ -204,8 +213,10 @@ struct Token {
 }
 
 - (void)setString:(NSString *)string {
+	editing = YES;
 	tokens.clear();
 	[super setString:string];
+	editing = NO;
 	[self updateTokens];
 }
 
@@ -223,7 +234,6 @@ struct Token {
 	if (origins.size() != lines) {
 		origins.resize(lines);
 		std::iota(origins.begin(), origins.end(), 0);
-		resultsBefore = engine_results();
 	}
 	for (NSUInteger i = ranges.count; i-- > 0;) {
 		NSUInteger start = ranges[i].rangeValue.location, end = NSMaxRange(ranges[i].rangeValue);
@@ -236,7 +246,7 @@ struct Token {
 - (void)didChangeText {
 	if (!self.isUndoing && origins.size() == (size_t)[self lineOf:self.string.length] + 1) {
 		string text = self.string.UTF8String;
-		auto moved = moved_references(text, origins, resultsBefore);
+		auto moved = moved_references(text, origins);
 		for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
 			NSRange range = [self rangeOf:it->first in:text];
 			NSString *replacement = ns(it->second);
@@ -245,6 +255,7 @@ struct Token {
 	}
 	origins.clear();
 	[super didChangeText];
+	editing = NO;
 	[self updateTokens];
 }
 
@@ -261,7 +272,8 @@ struct Token {
 
 - (void)insertReference:(NSInteger)line {
 	NSUInteger at = self.selectedRange.location;
-	BOOL joins = at > 0 && [NSCharacterSet.alphanumericCharacterSet characterIsMember:[self.string characterAtIndex:at - 1]];
+	unichar previous = at > 0 ? [self.string characterAtIndex:at - 1] : 0;
+	BOOL joins = previous == '_' || [NSCharacterSet.alphanumericCharacterSet characterIsMember:previous];
 	string text = (joins ? " " : "") + reference_to(self.string.UTF8String, line, [self lineOf:at]);
 	[self insertText:ns(text) replacementRange:self.selectedRange];
 }
@@ -619,7 +631,7 @@ struct Token {
 
 @end
 
-int main() {
+int main(int, char **argv) {
 	@autoreleasepool {
 		// Apps opened from Finder get no LANG, and libqalculate reads the C locale.
 		NSLocale *locale = NSLocale.currentLocale;
@@ -630,7 +642,7 @@ int main() {
 
 		static AppDelegate *delegate = [AppDelegate new];
 		static std::atomic<bool> redraw_queued = false;
-		engine_start([] {
+		engine_start(argv, [] {
 			if (!redraw_queued.exchange(true)) dispatch_async(dispatch_get_main_queue(), ^{
 				redraw_queued = false;
 				[delegate resultsChanged];

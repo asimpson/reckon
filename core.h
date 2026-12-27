@@ -7,7 +7,9 @@
 
 // Starts the calculator on its own thread, so the window never waits for it.
 // `changed` runs on that thread whenever engine_results() has something new.
-void engine_start(std::function<void()> changed);
+// `argv` is the program's own: the engine runs it again to download exchange
+// rates, and in that process engine_start() does so and exits.
+void engine_start(char **argv, std::function<void()> changed);
 void engine_evaluate(std::string text);
 // One entry per line of the sheet; empty when the line is not math.
 std::vector<std::string> engine_results();
@@ -32,10 +34,10 @@ std::string suggest_variable(const std::string &text, size_t line, const std::st
 
 // Following lines through edits: start with origins {0, 1, 2, ...}, call
 // track_edit() for each replacement of text from line `first` to line `last`,
-// then apply moved_references() to the edited text from last to first.
-// `results` are the answers from before the edits.
+// then apply moved_references() to the edited text from last to first, before
+// calling engine_evaluate() so deleted lines still have their old values.
 void track_edit(std::vector<int> &origins, size_t first, size_t last, bool from_line_start, bool to_line_end, size_t newlines);
-std::vector<std::pair<Reference, std::string>> moved_references(const std::string &text, const std::vector<int> &origins, const std::vector<std::string> &results);
+std::vector<std::pair<Reference, std::string>> moved_references(const std::string &text, const std::vector<int> &origins);
 
 extern const char *const example_sheet;
 

@@ -60,9 +60,10 @@ static void draw_text(GtkWidget *widget, GtkSnapshot *snapshot, const string &te
 
 struct Token {
 	int start, end; // character offsets
-	int width;
+	int width, spacing;
 	string answer;
 	GtkTextTag *tag; // hides the text and stretches it to the width of the token
+	bool operator==(const Token &other) const { return start == other.start && end == other.end && width == other.width && answer == other.answer; }
 };
 static std::vector<Token> tokens;
 static string suggestion; // the rest of the name being typed, drawn after the cursor
@@ -88,10 +89,18 @@ static void update_suggestion() {
 	gtk_widget_queue_draw(view);
 }
 
+// Whether the tag still covers its token; text that was replaced has lost it.
+static bool is_tagged(const Token &token) {
+	GtkTextIter start, end;
+	gtk_text_buffer_get_iter_at_offset(buffer, &start, token.start);
+	gtk_text_buffer_get_iter_at_offset(buffer, &end, token.end);
+	if (!gtk_text_iter_starts_tag(&start, token.tag)) return false;
+	gtk_text_iter_forward_to_tag_toggle(&start, token.tag); // returns false at the end of the buffer
+	return gtk_text_iter_equal(&start, &end);
+}
+
 static void update_tokens() {
-	GtkTextTagTable *tags = gtk_text_buffer_get_tag_table(buffer);
-	for (Token &token : tokens) gtk_text_tag_table_remove(tags, token.tag);
-	tokens.clear();
+	std::vector<Token> found;
 	std::vector<string> results = engine_results();
 	for (const Reference &reference : find_references(buffer_text())) {
 		if (reference.target >= reference.line || reference.target >= results.size() || results[reference.target].empty()) continue;
@@ -99,15 +108,25 @@ static void update_tokens() {
 		gtk_text_buffer_get_iter_at_line_index(buffer, &start, reference.line, reference.start);
 		end = start;
 		gtk_text_iter_forward_chars(&end, reference.length);
-		Token token = {gtk_text_iter_get_offset(&start), gtk_text_iter_get_offset(&end), 0, results[reference.target], nullptr};
+		Token token = {gtk_text_iter_get_offset(&start), gtk_text_iter_get_offset(&end), 0, 0, results[reference.target], nullptr};
 		int hidden_width = text_width(string(reference.length, '0')); // letter spacing cannot be negative
 		int length = reference.length, wanted = MIN(text_width(token.answer) + 14, 220);
-		int spacing = (MAX(0, wanted - hidden_width) + length - 1) / length; // whole pixels, as Pango rounds to them
-		token.width = hidden_width + spacing * length;
-		GdkRGBA hidden = {0, 0, 0, 0.0001}; // GTK ignores an alpha of exactly 0
-		token.tag = gtk_text_buffer_create_tag(buffer, nullptr, "letter-spacing", spacing * PANGO_SCALE, "foreground-rgba", &hidden, nullptr);
-		gtk_text_buffer_apply_tag(buffer, token.tag, &start, &end);
-		tokens.push_back(token);
+		token.spacing = (MAX(0, wanted - hidden_width) + length - 1) / length; // whole pixels, as Pango rounds to them
+		token.width = hidden_width + token.spacing * length;
+		found.push_back(token);
+	}
+	if (found != tokens || !std::all_of(tokens.begin(), tokens.end(), is_tagged)) {
+		GtkTextTagTable *tags = gtk_text_buffer_get_tag_table(buffer);
+		for (Token &token : tokens) gtk_text_tag_table_remove(tags, token.tag);
+		tokens = std::move(found);
+		for (Token &token : tokens) {
+			GtkTextIter start, end;
+			gtk_text_buffer_get_iter_at_offset(buffer, &start, token.start);
+			gtk_text_buffer_get_iter_at_offset(buffer, &end, token.end);
+			GdkRGBA hidden = {0, 0, 0, 0.0001}; // GTK ignores an alpha of exactly 0
+			token.tag = gtk_text_buffer_create_tag(buffer, nullptr, "letter-spacing", token.spacing * PANGO_SCALE, "foreground-rgba", &hidden, nullptr);
+			gtk_text_buffer_apply_tag(buffer, token.tag, &start, &end);
+		}
 	}
 	GtkTextIter insert, bound;
 	gtk_text_buffer_get_iter_at_mark(buffer, &insert, gtk_text_buffer_get_insert(buffer));
@@ -249,7 +268,8 @@ static void insert_reference(int line) {
 	GtkTextIter start, before;
 	gtk_text_buffer_get_selection_bounds(buffer, &start, nullptr);
 	before = start;
-	bool joins = !gtk_text_iter_starts_line(&start) && gtk_text_iter_backward_char(&before) && g_unichar_isalnum(gtk_text_iter_get_char(&before));
+	gunichar previous = !gtk_text_iter_starts_line(&start) && gtk_text_iter_backward_char(&before) ? gtk_text_iter_get_char(&before) : 0;
+	bool joins = g_unichar_isalnum(previous) || previous == '_';
 	insert((joins ? " " : "") + reference_to(buffer_text(), line, gtk_text_iter_get_line(&start)));
 }
 
@@ -264,8 +284,9 @@ static void on_press(GtkGestureClick *gesture, int, double x, double y, gpointer
 		return;
 	}
 	gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-	GtkTextIter at = cursor();
-	if (line >= 0 && line < gtk_text_iter_get_line(&at)) insert_reference(line);
+	GtkTextIter start; // where the reference goes, replacing any selection
+	gtk_text_buffer_get_selection_bounds(buffer, &start, nullptr);
+	if (line >= 0 && line < gtk_text_iter_get_line(&start)) insert_reference(line);
 }
 
 static void on_motion(GtkEventControllerMotion *, double x, double y, gpointer) {
@@ -359,6 +380,10 @@ static gboolean on_key(GtkEventControllerKey *, guint key, guint, GdkModifierTyp
 	if (!open) return FALSE;
 	GtkListBox *list = GTK_LIST_BOX(completion_list);
 	GtkListBoxRow *row = gtk_list_box_get_selected_row(list);
+	if (!row) {
+		gtk_widget_set_visible(completions, FALSE);
+		return key == GDK_KEY_Escape;
+	}
 	switch (key) {
 	case GDK_KEY_Tab:
 	case GDK_KEY_Return:
@@ -419,16 +444,14 @@ static void text_changed() {
 
 // References follow their lines through each edit. Undo and redo are not user
 // actions here: they restore the references together with the text.
-static bool editing = false, edited;
+static bool editing = false, edited, rewriting;
 static std::vector<int> origins;
-static std::vector<string> results_before;
 
 static void on_begin_action(GtkTextBuffer *, gpointer) {
 	editing = true;
 	edited = false;
 	origins.resize(gtk_text_buffer_get_line_count(buffer));
 	std::iota(origins.begin(), origins.end(), 0);
-	results_before = engine_results();
 }
 
 static void on_insert(GtkTextBuffer *, GtkTextIter *at, char *text, int length, gpointer) {
@@ -441,24 +464,26 @@ static void on_delete(GtkTextBuffer *, GtkTextIter *start, GtkTextIter *end, gpo
 }
 
 static void on_changed(GtkTextBuffer *, gpointer) {
+	if (rewriting) return;
 	edited = true;
 	if (!editing) text_changed();
 }
 
 static void on_end_action(GtkTextBuffer *, gpointer) {
-	if (edited) {
-		auto moved = moved_references(buffer_text(), origins, results_before);
-		for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-			GtkTextIter start, end;
-			gtk_text_buffer_get_iter_at_line_index(buffer, &start, it->first.line, it->first.start);
-			end = start;
-			gtk_text_iter_forward_chars(&end, it->first.length);
-			gtk_text_buffer_delete(buffer, &start, &end);
-			gtk_text_buffer_insert(buffer, &start, it->second.c_str(), -1);
-		}
-	}
 	editing = false;
-	if (edited) text_changed();
+	if (!edited) return;
+	auto moved = moved_references(buffer_text(), origins);
+	rewriting = true;
+	for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+		GtkTextIter start, end;
+		gtk_text_buffer_get_iter_at_line_index(buffer, &start, it->first.line, it->first.start);
+		end = start;
+		gtk_text_iter_forward_chars(&end, it->first.length);
+		gtk_text_buffer_delete(buffer, &start, &end);
+		gtk_text_buffer_insert(buffer, &start, it->second.c_str(), -1);
+	}
+	rewriting = false;
+	text_changed();
 }
 
 static GtkWidget *open_popover(GtkWidget *child) {
@@ -675,10 +700,10 @@ static void activate(GtkApplication *app, gpointer) {
 
 int main(int argc, char **argv) {
 	setlocale(LC_ALL, "");
-	gtk_disable_setlocale(); // the engine thread reads the locale while GTK starts
+	gtk_disable_setlocale(); // keep GTK from changing the calculator's locale
 	setenv("GSK_RENDERER", "cairo", 0); // a page of text needs no GPU context
 	sheets_init(string(g_get_user_data_dir()) + "/reckon");
-	engine_start([] {
+	engine_start(argv, [] {
 		if (!redraw_queued.exchange(true)) g_idle_add_once([](gpointer) {
 			redraw_queued = false;
 			if (view) update_tokens();

@@ -5,7 +5,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "reckon";
-  version = "0.1.0";
+  version = builtins.head (builtins.match ".*ShortVersionString</key><string>([^<]*)<.*" (builtins.readFile ./Info.plist));
   src = lib.fileset.toSource {
     root = ./.;
     fileset = lib.fileset.unions [ ./Makefile ./core.cpp ./core.h ./linux.cpp ./macos.mm ./Info.plist ./icon.svg ./dev.asimpson.reckon.desktop ];

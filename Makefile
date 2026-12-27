@@ -1,7 +1,8 @@
+PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr/local
 CXXFLAGS ?= -O2
-CXXFLAGS += -std=c++20 -Wall $(shell pkg-config --cflags libqalculate gmp mpfr)
-LDLIBS += $(shell pkg-config --libs libqalculate)
+CXXFLAGS += -std=c++20 -Wall $(shell $(PKG_CONFIG) --cflags libqalculate gmp mpfr)
+LDLIBS += $(shell $(PKG_CONFIG) --libs libqalculate)
 
 ifeq ($(shell uname),Darwin)
 
@@ -23,8 +24,8 @@ else
 
 all: reckon
 
-reckon: CXXFLAGS += $(shell pkg-config --cflags gtk4)
-reckon: LDLIBS += $(shell pkg-config --libs gtk4)
+reckon: CXXFLAGS += $(shell $(PKG_CONFIG) --cflags gtk4)
+reckon: LDLIBS += $(shell $(PKG_CONFIG) --libs gtk4)
 reckon: core.cpp core.h linux.cpp
 	$(CXX) $(CXXFLAGS) core.cpp linux.cpp -o $@ $(LDFLAGS) $(LDLIBS)
 

@@ -11,6 +11,9 @@
 	<key>CFBundleVersion</key><string>1</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>SUEnableAutomaticChecks</key><true/>
+	<key>SUFeedURL</key><string>https://github.com/asimpson/reckon/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key><string>C91wc6NG3Da5Eva/5YYMDSdYL3WcIdjaJzrKBkEZfrw=</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>

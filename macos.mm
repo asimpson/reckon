@@ -362,6 +362,13 @@ struct Token {
 
 // ---- Sheets ----
 
+// The parts of Sparkle used here. It is loaded while running, because only
+// released copies contain it.
+@interface NSObject (Sparkle)
+- (instancetype)initWithStartingUpdater:(BOOL)start updaterDelegate:(id)updaterDelegate userDriverDelegate:(id)userDriverDelegate;
+- (void)checkForUpdates:(id)sender;
+@end
+
 @interface AppDelegate : NSObject <NSApplicationDelegate, NSTextViewDelegate, NSMenuDelegate>
 @end
 
@@ -371,6 +378,7 @@ struct Token {
 	NSMenu *sheetsMenu;
 	string sheet; // name of the open sheet
 	NSTimer *saveTimer;
+	id updater;
 }
 
 - (void)showName {
@@ -585,6 +593,17 @@ struct Token {
 	[window makeFirstResponder:view];
 	[window makeKeyAndOrderFront:nil];
 	[NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification { [self performSelector:@selector(startUpdater) withObject:nil afterDelay:1]; }
+
+// Checks for a new version once a day.
+- (void)startUpdater {
+	NSBundle *sparkle = [NSBundle bundleWithPath:[NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"]];
+	if (![sparkle load]) return;
+	updater = [[sparkle classNamed:@"SPUStandardUpdaterController"] alloc];
+	updater = [updater initWithStartingUpdater:YES updaterDelegate:nil userDriverDelegate:nil];
+	[[NSApp.mainMenu itemAtIndex:0].submenu insertItemWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@"" atIndex:1].target = updater;
 }
 
 - (void)resultsChanged { [view updateTokens]; }

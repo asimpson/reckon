@@ -13,14 +13,14 @@ tip = 20%                        0.2
 
 ## Install
 
-On an Apple silicon Mac with macOS 14 or later, download `reckon-macos-arm64.zip` from [Releases](https://github.com/asimpson/reckon/releases) and move Reckon to Applications.
+On an Apple silicon Mac with macOS 14 or later, download `reckon-macos-arm64.zip` from [Releases](https://github.com/asimpson/reckon/releases) and move Reckon to Applications. It looks for a new version once a day and offers to install it. Reckon > Check for Updates… looks right away.
 
-On NixOS, add this to `configuration.nix`. The repository is private, so whoever runs `nixos-rebuild` needs SSH access to it.
+On NixOS, add this to `configuration.nix`.
 
 ```nix
 environment.systemPackages = [
   (import (builtins.fetchGit {
-    url = "git@github.com:asimpson/reckon.git";
+    url = "https://github.com/asimpson/reckon.git";
     ref = "refs/tags/v0.1.1";
   }) { inherit pkgs; })
 ];
@@ -32,6 +32,8 @@ From a checkout, `nix-env -i -f .` works on both. On macOS the app lands in `~/.
 brew install libqalculate librsvg pkgconf
 make && cp -R Reckon.app /Applications/
 ```
+
+Copies you build yourself do not check for updates.
 
 ## Use
 
@@ -55,7 +57,7 @@ make && cp -R Reckon.app /Applications/
 
 Sheets save themselves as plain text in `~/.local/share/reckon` on Linux and `~/Library/Application Support/Reckon` on macOS. To bring over nascTUI sessions, copy them there and change `.nasc` to `.txt`. Their `ans3` references become `line3`.
 
-Exchange rates are downloaded when a sheet uses a currency and the saved rates are more than a day old. Nothing else touches the network.
+Exchange rates are downloaded when a sheet uses a currency and the saved rates are more than a day old. The Mac download also checks GitHub for a new version once a day. Nothing else touches the network.
 
 ## Release
 
@@ -65,7 +67,7 @@ Set the version in `Info.plist` (Nix reads it from there too), commit, then push
 git tag v0.1.1 && git push origin v0.1.1
 ```
 
-GitHub Actions tests both platforms, signs and notarizes the Mac app, and publishes the release. It needs the repository secrets `DEVELOPER_ID_P12`, `DEVELOPER_ID_P12_PASSWORD`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_KEY_P8`. The `.p12` and `.p8` are base64.
+GitHub Actions tests both platforms, signs and notarizes the Mac app, and publishes the release. It needs the repository secrets `DEVELOPER_ID_P12`, `DEVELOPER_ID_P12_PASSWORD`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, and `SPARKLE_PRIVATE_KEY`. The `.p12` and `.p8` are base64. The Sparkle key signs updates and must match `SUPublicEDKey` in `Info.plist`; it is also in the login keychain of the Mac that made it, under the account `reckon`.
 
 ## License
 

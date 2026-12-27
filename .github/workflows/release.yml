@@ -52,6 +52,7 @@ jobs:
       - name: Build
         run: |
           make
+          ./macos-sparkle.sh
           plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" Reckon.app/Contents/Info.plist
           # A Homebrew library would be missing on other Macs.
           ! otool -L Reckon.app/Contents/MacOS/Reckon | tail -n +2 | grep -vE '^\s+(/usr/lib|/System)/'
@@ -69,7 +70,11 @@ jobs:
           security import "$RUNNER_TEMP/devid.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-          codesign --force --options runtime --timestamp --sign "Developer ID Application" Reckon.app
+          sparkle=Reckon.app/Contents/Frameworks/Sparkle.framework
+          for code in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle" Reckon.app; do
+            codesign --force --options runtime --timestamp --sign "Developer ID Application" "$code"
+          done
+          codesign --verify --deep --strict Reckon.app
 
       - name: Notarize and staple
         env:
@@ -87,7 +92,15 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
-          ditto -c -k --keepParent Reckon.app reckon-macos-arm64.zip
+          mkdir release
+          ditto -c -k --keepParent Reckon.app release/reckon-macos-arm64.zip
+          # Installed copies read appcast.xml from the latest release.
+          echo "$SPARKLE_PRIVATE_KEY" | deps/sparkle/bin/generate_appcast --ed-key-file - \
+            --download-url-prefix "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/" \
+            --link "https://github.com/$GITHUB_REPOSITORY/releases" release
+          grep -q sparkle:edSignature release/appcast.xml
+          cd release
           shasum -a 256 reckon-macos-arm64.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" reckon-macos-arm64.zip SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" reckon-macos-arm64.zip appcast.xml SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes

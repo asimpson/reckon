@@ -3,6 +3,7 @@
 #include "core.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <clocale>
 #include <cstdio>
@@ -83,6 +84,9 @@ int main() {
 	auto results = engine_results();
 	for (size_t i = 0; i < std::size(lines); i++)
 		if (results[i] != lines[i].second) failures++, printf("%s\n  expected %s\n  got      %s\n", lines[i].first, lines[i].second, results[i].c_str());
+	for (auto &test : {std::array<std::string, 2>{"2 + r", "ent"}, {"ren", "t"}, {"rent", ""}, {"2 + x", ""}, {"R", ""}, {"5 // r", ""}, {"rent r", "ent"}})
+		if (std::string got = suggest_variable(sheet, std::size(lines), test[0]); got != test[1]) failures++, printf("suggesting after \"%s\"\n  expected %s\n  got      %s\n", test[0].c_str(), test[1].c_str(), got.c_str());
+	if (!suggest_variable(sheet, 5, "r").empty()) failures++, puts("suggested a name from a line below");
 	printf("%zu lines, %d wrong\n", std::size(lines), failures);
 	fflush(stdout);
 	_exit(failures != 0);

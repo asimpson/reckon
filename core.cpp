@@ -407,6 +407,21 @@ string reference_to(const string &text, size_t target, size_t from) {
 	return name.empty() ? "line" + std::to_string(target + 1) : name;
 }
 
+string suggest_variable(const string &text, size_t line, const string &before) {
+	static const std::regex typing(R"((?:.*[^\w])?([A-Za-z_]\w*))");
+	std::smatch match;
+	if (before.find("//") != string::npos || before.find('#') != string::npos || !std::regex_match(before, match, typing)) return "";
+	string prefix = match[1];
+	vector<string> lines = split_lines(text), answers = engine_results();
+	for (size_t i = std::min({line, lines.size(), answers.size()}); i-- > 0;) { // the nearest one first
+		string expression = normalize(lines[i]);
+		if (answers[i].empty() || !std::regex_match(expression, match, assignment)) continue;
+		string name = match[1];
+		if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) return name.substr(prefix.size());
+	}
+	return "";
+}
+
 string continue_answer(const string &line_text, size_t line, const string &typed) {
 	static const std::set<string> operators = {"+", "-", "*", "/", "^", "×", "÷", "−"};
 	string above = "line" + std::to_string(line);

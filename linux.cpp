@@ -65,6 +65,7 @@ struct Token {
 	GtkTextTag *tag; // hides the text and stretches it to the width of the token
 };
 static std::vector<Token> tokens;
+static string suggestion; // the rest of the name being typed, drawn after the cursor
 static int last_insert, last_bound; // where the cursor was, to tell which way it moves
 
 static int text_width(const string &text) {
@@ -73,6 +74,18 @@ static int text_width(const string &text) {
 	pango_layout_get_pixel_size(layout, &width, nullptr);
 	g_object_unref(layout);
 	return width;
+}
+
+static void update_suggestion() {
+	GtkTextIter start = cursor(), end = start;
+	suggestion.clear();
+	if (gtk_text_iter_ends_line(&end) && !gtk_text_buffer_get_has_selection(buffer)) {
+		gtk_text_iter_set_line_offset(&start, 0);
+		char *before = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+		suggestion = suggest_variable(buffer_text(), gtk_text_iter_get_line(&start), before);
+		g_free(before);
+	}
+	gtk_widget_queue_draw(view);
 }
 
 static void update_tokens() {
@@ -101,7 +114,7 @@ static void update_tokens() {
 	gtk_text_buffer_get_iter_at_mark(buffer, &bound, gtk_text_buffer_get_selection_bound(buffer));
 	last_insert = gtk_text_iter_get_offset(&insert);
 	last_bound = gtk_text_iter_get_offset(&bound);
-	gtk_widget_queue_draw(view);
+	update_suggestion();
 }
 
 static void draw_tokens(GtkWidget *widget, GtkSnapshot *snapshot, GdkRGBA accent) {
@@ -141,6 +154,7 @@ static void on_mark_set(GtkTextBuffer *, GtkTextIter *, GtkTextMark *mark, gpoin
 		return;
 	}
 	last = at;
+	update_suggestion();
 }
 
 // Selects the token beside the cursor, so that deleting removes all of it.
@@ -168,7 +182,14 @@ static void sheet_view_snapshot_layer(GtkTextView *text_view, GtkTextViewLayer l
 	dim = text;
 	dim.alpha = 0.4;
 	gdk_rgba_parse(&accent, text.red > 0.5 ? "#8ab4f8" : "#1a5fb4");
-	if (layer != GTK_TEXT_VIEW_LAYER_BELOW_TEXT) return draw_tokens(widget, snapshot, accent);
+	if (layer != GTK_TEXT_VIEW_LAYER_BELOW_TEXT) {
+		draw_tokens(widget, snapshot, accent);
+		GtkTextIter iter = cursor();
+		GdkRectangle at;
+		gtk_text_view_get_iter_location(text_view, &iter, &at);
+		if (!suggestion.empty() && at.x < column_x) draw_text(widget, snapshot, suggestion, at.x, at.y, column_x - at.x, PANGO_ALIGN_LEFT, dim);
+		return;
+	}
 	GdkRGBA tint = text;
 	tint.alpha = 0.04;
 	graphene_rect_t background = GRAPHENE_RECT_INIT((float)column_x, (float)visible.y - 100, (float)column, (float)visible.height + 200);
@@ -330,6 +351,10 @@ static gboolean on_key(GtkEventControllerKey *, guint key, guint, GdkModifierTyp
 	if (key == GDK_KEY_BackSpace || key == GDK_KEY_Delete) select_token(key == GDK_KEY_BackSpace);
 	gunichar typed = state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK) ? 0 : gdk_keyval_to_unicode(key);
 	if (g_unichar_isprint(typed) && continue_from_above(typed)) return TRUE;
+	if (key == GDK_KEY_Tab && !open && !suggestion.empty()) {
+		insert(suggestion);
+		return TRUE;
+	}
 	if ((key == GDK_KEY_Tab && !open) || (key == GDK_KEY_space && (state & GDK_CONTROL_MASK))) return show_completions(true);
 	if (!open) return FALSE;
 	GtkListBox *list = GTK_LIST_BOX(completion_list);

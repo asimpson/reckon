@@ -26,6 +26,9 @@ std::string reference_to(const std::string &text, size_t target, size_t from);
 // What a line becomes when `typed` starts it with an operator, which continues
 // from the answer above, or "" to type as usual.
 std::string continue_answer(const std::string &line_text, size_t line, const std::string &typed);
+// The rest of the name being typed at the end of `before`, the text in front of
+// the cursor on `line`, when a line above assigns one that starts that way.
+std::string suggest_variable(const std::string &text, size_t line, const std::string &before);
 
 // Following lines through edits: start with origins {0, 1, 2, ...}, call
 // track_edit() for each replacement of text from line `first` to line `last`,

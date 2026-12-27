@@ -15,13 +15,15 @@ tip = 20%                        0.2
 
 On an Apple silicon Mac with macOS 14 or later, download `reckon-macos-arm64.zip` from [Releases](https://github.com/asimpson/reckon/releases) and move Reckon to Applications.
 
-On NixOS, add a release to `environment.systemPackages`:
+On NixOS, add this to `configuration.nix`. The repository is private, so whoever runs `nixos-rebuild` needs SSH access to it.
 
 ```nix
-(import (builtins.fetchGit {
-  url = "git@github.com:asimpson/reckon.git";
-  ref = "refs/tags/v0.1.0";
-}) { inherit pkgs; })
+environment.systemPackages = [
+  (import (builtins.fetchGit {
+    url = "git@github.com:asimpson/reckon.git";
+    ref = "refs/tags/v0.1.0";
+  }) { inherit pkgs; })
+];
 ```
 
 From a checkout, `nix-env -i -f .` works on both. On macOS the app lands in `~/.nix-profile/Applications`. To build on macOS with Homebrew instead:
@@ -39,7 +41,7 @@ make && cp -R Reckon.app /Applications/
 - `ans` is always the answer above.
 - `//` and `#` start comments. Lines that are not math are left alone.
 - `to` or `in` converts: `72 F to C`, `$50 to EUR`, `255 to hex`.
-- Tab completes functions, units and your own names.
+- Names from the lines above are suggested as you type: after `foo = 5`, typing `2 + f` shows the rest of `foo` in gray, and Tab accepts it. Tab also completes functions and units.
 - Copy Result copies the current line's answer, or every answer in the selection.
 
 | | Linux | macOS |

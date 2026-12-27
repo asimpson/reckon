@@ -29,6 +29,7 @@ struct Token {
 
 @implementation SheetView {
 	std::vector<Token> tokens;
+	string suggestion; // the rest of the name being typed, drawn after the cursor
 	BOOL editing; // the text is changing, so tokens are out of date
 	std::vector<int> origins;
 	std::vector<string> resultsBefore;
@@ -94,6 +95,17 @@ struct Token {
 	return NSMakeRange(before.length, reference.length);
 }
 
+- (void)updateSuggestion {
+	NSRange at = self.selectedRange;
+	NSString *text = self.string;
+	suggestion.clear();
+	if (at.length == 0 && !self.hasMarkedText && (at.location == text.length || [text characterAtIndex:at.location] == '\n')) {
+		NSUInteger start = [text lineRangeForRange:at].location;
+		suggestion = suggest_variable(text.UTF8String, [self lineOf:start], [text substringWithRange:NSMakeRange(start, at.location - start)].UTF8String);
+	}
+	self.needsDisplay = YES;
+}
+
 - (void)updateTokens {
 	string text = self.string.UTF8String;
 	std::vector<string> results = engine_results();
@@ -105,7 +117,7 @@ struct Token {
 		found.push_back({[self rangeOf:reference in:text], answer, MIN(ceil(width) + 14, 220)});
 	}
 	editing = NO;
-	self.needsDisplay = YES;
+	[self updateSuggestion];
 	if (found == tokens) return;
 	tokens = found;
 	NSRange all = NSMakeRange(0, self.string.length);
@@ -141,6 +153,12 @@ struct Token {
 - (void)drawRect:(NSRect)dirty {
 	[super drawRect:dirty];
 	NSLayoutManager *layout = self.layoutManager;
+	if (!suggestion.empty()) {
+		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:self.selectedRange.location - 1];
+		NSRect typed = [layout boundingRectForGlyphRange:NSMakeRange(glyph, 1) inTextContainer:self.textContainer];
+		CGFloat x = self.textContainerOrigin.x + NSMaxX(typed);
+		[self drawText:ns(suggestion) in:NSMakeRect(x, self.textContainerOrigin.y + NSMinY(typed), NSWidth(self.bounds) - self.resultsWidth - x, NSHeight(typed)) align:NSTextAlignmentLeft color:NSColor.tertiaryLabelColor];
+	}
 	CGFloat height = ceil([layout defaultLineHeightForFont:self.font]);
 	for (const Token &token : tokens) {
 		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:token.range.location];
@@ -169,6 +187,7 @@ struct Token {
 		ranges = @[ [NSValue valueWithRange:NSMakeRange(start, MAX(start, end) - start)] ];
 	}
 	[super setSelectedRanges:ranges affinity:affinity stillSelecting:selecting];
+	if (!editing) [self updateSuggestion];
 }
 
 - (void)deleteBackward:(id)sender {
@@ -334,7 +353,8 @@ struct Token {
 }
 
 - (void)insertTab:(id)sender {
-	if (self.rangeForUserCompletion.location == NSNotFound) [super insertTab:sender];
+	if (!suggestion.empty()) [self insertText:ns(suggestion) replacementRange:self.selectedRange];
+	else if (self.rangeForUserCompletion.location == NSNotFound) [super insertTab:sender];
 	else [self complete:sender];
 }
 

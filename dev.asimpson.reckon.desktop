@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Reckon
+Comment=A notepad that does math
+Exec=reckon
+Icon=dev.asimpson.reckon
+Categories=Utility;Calculator;GTK;
+Keywords=calculator;math;convert;units;currency;
+StartupNotify=true

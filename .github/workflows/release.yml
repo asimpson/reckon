@@ -42,7 +42,7 @@ jobs:
 
       - name: Build dependencies
         run: |
-          brew install librsvg libicns pkgconf
+          brew install librsvg pkgconf
           ./macos-deps.sh
           echo "PKG_CONFIG_PATH=$PWD/deps/lib/pkgconfig" >> "$GITHUB_ENV"
 

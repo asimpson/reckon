@@ -27,7 +27,7 @@ On NixOS, add a release to `environment.systemPackages`:
 From a checkout, `nix-env -i -f .` works on both. On macOS the app lands in `~/.nix-profile/Applications`. To build on macOS with Homebrew instead:
 
 ```sh
-brew install libqalculate librsvg libicns pkgconf
+brew install libqalculate librsvg pkgconf
 make && cp -R Reckon.app /Applications/
 ```
 

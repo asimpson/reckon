@@ -13,7 +13,7 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ pkgs.pkg-config ]
     ++ lib.optional stdenv.isLinux pkgs.wrapGAppsHook4
-    ++ lib.optionals stdenv.isDarwin [ pkgs.librsvg pkgs.libicns ];
+    ++ lib.optionals stdenv.isDarwin [ pkgs.librsvg ];
   buildInputs = [ pkgs.libqalculate ] ++ lib.optional stdenv.isLinux pkgs.gtk4;
 
   makeFlags = [ "PREFIX=$(out)" ];

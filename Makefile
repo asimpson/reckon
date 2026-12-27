@@ -12,8 +12,12 @@ all: $(APP)/MacOS/Reckon
 $(APP)/MacOS/Reckon: core.cpp core.h macos.mm Info.plist icon.svg
 	mkdir -p $(APP)/MacOS $(APP)/Resources
 	cp Info.plist $(APP)/
-	for size in 16 32 128 256 512; do rsvg-convert -w $$size -h $$size icon.svg -o icon_$$size.png; done
-	png2icns $(APP)/Resources/Reckon.icns icon_*.png && rm icon_*.png
+	mkdir -p Reckon.iconset
+	for size in 16 32 128 256 512; do \
+		rsvg-convert -w $$size -h $$size icon.svg -o Reckon.iconset/icon_$${size}x$$size.png; \
+		rsvg-convert -w $$((size * 2)) -h $$((size * 2)) icon.svg -o Reckon.iconset/icon_$${size}x$$size@2x.png; \
+	done
+	/usr/bin/iconutil -c icns Reckon.iconset -o $(APP)/Resources/Reckon.icns && rm -r Reckon.iconset
 	$(CXX) $(CXXFLAGS) -fobjc-arc core.cpp macos.mm -o $@ $(LDFLAGS) $(LDLIBS) -framework Cocoa
 
 install: all

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <clocale>
+#include <numeric>
 #include <unistd.h>
 
 using std::string;
@@ -14,10 +15,24 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 
 // ---- The sheet: an NSTextView that draws line numbers and results in its margins ----
 
-@interface SheetView : NSTextView
+// "line3" is drawn as a token that shows the answer on line 3.
+struct Token {
+	NSRange range;
+	string answer;
+	CGFloat width;
+	bool operator==(const Token &other) const { return NSEqualRanges(range, other.range) && answer == other.answer; }
+};
+
+@interface SheetView : NSTextView <NSLayoutManagerDelegate>
+- (void)updateTokens;
 @end
 
-@implementation SheetView
+@implementation SheetView {
+	std::vector<Token> tokens;
+	BOOL editing; // the text is changing, so tokens are out of date
+	std::vector<int> origins;
+	std::vector<string> resultsBefore;
+}
 
 - (CGFloat)resultsWidth { return MAX(120, MIN(420, NSWidth(self.bounds) * 0.4)); }
 
@@ -70,6 +85,177 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 	}];
 }
 
+// ---- References ----
+
+- (NSRange)rangeOf:(const Reference &)reference in:(const string &)text {
+	size_t at = 0;
+	for (size_t line = 0; line < reference.line; line++) at = text.find('\n', at) + 1;
+	NSString *before = [[NSString alloc] initWithBytes:text.data() length:at + reference.start encoding:NSUTF8StringEncoding];
+	return NSMakeRange(before.length, reference.length);
+}
+
+- (void)updateTokens {
+	string text = self.string.UTF8String;
+	std::vector<string> results = engine_results();
+	std::vector<Token> found;
+	for (const Reference &reference : find_references(text)) {
+		if (reference.target >= reference.line || reference.target >= results.size() || results[reference.target].empty()) continue;
+		const string &answer = results[reference.target];
+		CGFloat width = [ns(answer) sizeWithAttributes:@{NSFontAttributeName : self.font}].width;
+		found.push_back({[self rangeOf:reference in:text], answer, MIN(ceil(width) + 14, 220)});
+	}
+	editing = NO;
+	self.needsDisplay = YES;
+	if (found == tokens) return;
+	tokens = found;
+	NSRange all = NSMakeRange(0, self.string.length);
+	[self.layoutManager invalidateGlyphsForCharacterRange:all changeInLength:0 actualCharacterRange:nil];
+	[self.layoutManager invalidateLayoutForCharacterRange:all actualCharacterRange:nil];
+}
+
+- (const Token *)tokenAt:(NSUInteger)character {
+	for (const Token &token : tokens)
+		if (NSLocationInRange(character, token.range)) return &token;
+	return nullptr;
+}
+
+// A token's first character becomes a space as wide as the token; the rest take no room.
+- (NSUInteger)layoutManager:(NSLayoutManager *)layout shouldGenerateGlyphs:(const CGGlyph *)glyphs properties:(const NSGlyphProperty *)properties characterIndexes:(const NSUInteger *)characters font:(NSFont *)font forGlyphRange:(NSRange)range {
+	if (tokens.empty()) return 0;
+	std::vector<NSGlyphProperty> changed(properties, properties + range.length);
+	for (NSUInteger i = 0; i < range.length; i++)
+		if (const Token *token = [self tokenAt:characters[i]]) changed[i] = characters[i] == token->range.location ? NSGlyphPropertyControlCharacter : NSGlyphPropertyNull;
+	[layout setGlyphs:glyphs properties:changed.data() characterIndexes:characters font:font forGlyphRange:range];
+	return range.length;
+}
+
+- (NSControlCharacterAction)layoutManager:(NSLayoutManager *)layout shouldUseAction:(NSControlCharacterAction)action forControlCharacterAtIndex:(NSUInteger)character {
+	return [self tokenAt:character] ? NSControlCharacterActionWhitespace : action;
+}
+
+- (NSRect)layoutManager:(NSLayoutManager *)layout boundingBoxForControlGlyphAtIndex:(NSUInteger)glyph forTextContainer:(NSTextContainer *)container proposedLineFragment:(NSRect)line glyphPosition:(NSPoint)position characterIndex:(NSUInteger)character {
+	const Token *token = [self tokenAt:character];
+	return NSMakeRect(position.x, position.y, token ? token->width : 0, NSHeight(line));
+}
+
+- (void)drawRect:(NSRect)dirty {
+	[super drawRect:dirty];
+	NSLayoutManager *layout = self.layoutManager;
+	CGFloat height = ceil([layout defaultLineHeightForFont:self.font]);
+	for (const Token &token : tokens) {
+		NSUInteger glyph = [layout glyphIndexForCharacterAtIndex:token.range.location];
+		NSRect line = [layout lineFragmentRectForGlyphAtIndex:glyph effectiveRange:nil];
+		CGFloat x = self.textContainerOrigin.x + NSMinX(line) + [layout locationForGlyphAtIndex:glyph].x;
+		line = NSOffsetRect(line, 0, self.textContainerOrigin.y);
+		BOOL selected = NSIntersectionRange(self.selectedRange, token.range).length > 0;
+		[[NSColor.controlAccentColor colorWithAlphaComponent:selected ? 1 : 0.18] setFill];
+		[[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x + 1, NSMaxY(line) - height, token.width - 2, height) xRadius:5 yRadius:5] fill];
+		[self drawText:ns(token.answer) in:NSMakeRect(x + 6, NSMinY(line), token.width - 12, NSHeight(line)) align:NSTextAlignmentCenter color:selected ? NSColor.alternateSelectedControlTextColor : NSColor.controlAccentColor];
+	}
+}
+
+// The cursor steps over a token instead of into its hidden text.
+- (NSUInteger)besideToken:(NSUInteger)at from:(NSUInteger)last {
+	const Token *token = [self tokenAt:at];
+	if (!token || at == token->range.location) return at;
+	return last == NSMaxRange(token->range) ? token->range.location : NSMaxRange(token->range);
+}
+
+- (void)setSelectedRanges:(NSArray<NSValue *> *)ranges affinity:(NSSelectionAffinity)affinity stillSelecting:(BOOL)selecting {
+	if (!editing && !tokens.empty() && ranges.count == 1) {
+		NSRange from = self.selectedRange, to = ranges[0].rangeValue;
+		NSUInteger start = [self besideToken:to.location from:from.location];
+		NSUInteger end = to.length ? [self besideToken:NSMaxRange(to) from:NSMaxRange(from)] : start;
+		ranges = @[ [NSValue valueWithRange:NSMakeRange(start, MAX(start, end) - start)] ];
+	}
+	[super setSelectedRanges:ranges affinity:affinity stillSelecting:selecting];
+}
+
+- (void)deleteBackward:(id)sender {
+	NSRange selected = self.selectedRange;
+	const Token *token = selected.length || !selected.location ? nullptr : [self tokenAt:selected.location - 1];
+	if (token) self.selectedRange = token->range;
+	[super deleteBackward:sender];
+}
+
+- (void)deleteForward:(id)sender {
+	const Token *token = self.selectedRange.length ? nullptr : [self tokenAt:self.selectedRange.location];
+	if (token) self.selectedRange = token->range;
+	[super deleteForward:sender];
+}
+
+- (void)setString:(NSString *)string {
+	tokens.clear();
+	[super setString:string];
+	[self updateTokens];
+}
+
+// References follow their lines through each edit. Undo and redo restore the
+// references together with the text.
+- (BOOL)isUndoing { return self.undoManager.isUndoing || self.undoManager.isRedoing; }
+
+- (BOOL)shouldChangeTextInRanges:(NSArray<NSValue *> *)ranges replacementStrings:(NSArray<NSString *> *)strings {
+	if (![super shouldChangeTextInRanges:ranges replacementStrings:strings]) return NO;
+	if (!strings) return YES; // only attributes change
+	editing = YES;
+	if (self.isUndoing) return YES;
+	NSString *text = self.string;
+	size_t lines = [self lineOf:text.length] + 1;
+	if (origins.size() != lines) {
+		origins.resize(lines);
+		std::iota(origins.begin(), origins.end(), 0);
+		resultsBefore = engine_results();
+	}
+	for (NSUInteger i = ranges.count; i-- > 0;) {
+		NSUInteger start = ranges[i].rangeValue.location, end = NSMaxRange(ranges[i].rangeValue);
+		BOOL fromLineStart = start == 0 || [text characterAtIndex:start - 1] == '\n', toLineEnd = end == text.length || [text characterAtIndex:end] == '\n';
+		track_edit(origins, [self lineOf:start], [self lineOf:end], fromLineStart, toLineEnd, [strings[i] componentsSeparatedByString:@"\n"].count - 1);
+	}
+	return YES;
+}
+
+- (void)didChangeText {
+	if (!self.isUndoing && origins.size() == (size_t)[self lineOf:self.string.length] + 1) {
+		string text = self.string.UTF8String;
+		auto moved = moved_references(text, origins, resultsBefore);
+		for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+			NSRange range = [self rangeOf:it->first in:text];
+			NSString *replacement = ns(it->second);
+			if ([super shouldChangeTextInRanges:@[ [NSValue valueWithRange:range] ] replacementStrings:@[ replacement ]]) [self.textStorage replaceCharactersInRange:range withString:replacement];
+		}
+	}
+	origins.clear();
+	[super didChangeText];
+	[self updateTokens];
+}
+
+// Starting a line with an operator continues from the answer above it.
+- (void)insertText:(id)typed replacementRange:(NSRange)range {
+	NSUInteger at = self.selectedRange.location;
+	if ([typed isKindOfClass:NSString.class] && range.location == NSNotFound && self.selectedRange.length == 0 && !self.hasMarkedText && (at == self.string.length || [self.string characterAtIndex:at] == '\n')) {
+		NSUInteger start = [self.string lineRangeForRange:NSMakeRange(at, 0)].location;
+		string text = continue_answer([self.string substringWithRange:NSMakeRange(start, at - start)].UTF8String, [self lineOf:at], [typed UTF8String]);
+		if (!text.empty()) return [super insertText:ns(text) replacementRange:NSMakeRange(start, at - start)];
+	}
+	[super insertText:typed replacementRange:range];
+}
+
+- (void)insertReference:(NSInteger)line {
+	NSUInteger at = self.selectedRange.location;
+	BOOL joins = at > 0 && [NSCharacterSet.alphanumericCharacterSet characterIsMember:[self.string characterAtIndex:at - 1]];
+	string text = (joins ? " " : "") + reference_to(self.string.UTF8String, line, [self lineOf:at]);
+	[self insertText:ns(text) replacementRange:self.selectedRange];
+}
+
+- (void)insertPreviousAnswer:(id)sender {
+	std::vector<string> results = engine_results();
+	NSInteger line = MIN([self lineOf:self.selectedRange.location], (NSInteger)results.size()) - 1;
+	while (line >= 0 && results[line].empty()) line--;
+	if (line >= 0) [self insertReference:line];
+}
+
+// ---- Results ----
+
 - (BOOL)isOverResults:(NSEvent *)event { return [self convertPoint:event.locationInWindow fromView:nil].x >= NSWidth(self.bounds) - self.resultsWidth; }
 
 // The line whose result is under the pointer, or -1.
@@ -98,7 +284,7 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 - (void)mouseDown:(NSEvent *)event {
 	if (![self isOverResults:event]) return [super mouseDown:event];
 	NSInteger line = [self resultAt:event];
-	if (line >= 0 && line < [self lineOf:self.selectedRange.location]) [self insertText:[NSString stringWithFormat:@"ans%ld", line + 1] replacementRange:self.selectedRange];
+	if (line >= 0 && line < [self lineOf:self.selectedRange.location]) [self insertReference:line];
 }
 
 - (void)mouseMoved:(NSEvent *)event {
@@ -193,7 +379,6 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 
 - (void)textDidChange:(NSNotification *)notification {
 	engine_evaluate(view.string.UTF8String);
-	view.needsDisplay = YES;
 	[saveTimer invalidate];
 	saveTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(save) userInfo:nil repeats:NO];
 }
@@ -310,6 +495,7 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 	[edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
 	[edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
 	[edit addItemWithTitle:@"Copy Result" action:@selector(copyResult:) keyEquivalent:@"C"];
+	[edit addItemWithTitle:@"Insert Previous Answer" action:@selector(insertPreviousAnswer:) keyEquivalent:@"\\"];
 	[edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
 	[edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
 	[edit addItem:NSMenuItem.separatorItem];
@@ -345,6 +531,7 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 	[storage addLayoutManager:layout];
 	[layout addTextContainer:container];
 	view = [[SheetView alloc] initWithFrame:scroller.bounds textContainer:container];
+	layout.delegate = view;
 	container.widthTracksTextView = NO;
 	view.autoresizingMask = NSViewWidthSizable;
 	view.verticallyResizable = YES;
@@ -380,7 +567,7 @@ static NSString *ns(const string &s) { return [NSString stringWithUTF8String:s.c
 	[NSApp activateIgnoringOtherApps:YES];
 }
 
-- (void)resultsChanged { view.needsDisplay = YES; }
+- (void)resultsChanged { [view updateTokens]; }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { return YES; }

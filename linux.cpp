@@ -2,8 +2,10 @@
 
 #include <gtk/gtk.h>
 
+#include <algorithm>
 #include <atomic>
 #include <clocale>
+#include <numeric>
 #include <unistd.h>
 
 using std::string;
@@ -54,8 +56,108 @@ static void draw_text(GtkWidget *widget, GtkSnapshot *snapshot, const string &te
 	g_object_unref(layout);
 }
 
+// ---- References: "line3" is drawn as a token that shows the answer on line 3 ----
+
+struct Token {
+	int start, end; // character offsets
+	int width;
+	string answer;
+	GtkTextTag *tag; // hides the text and stretches it to the width of the token
+};
+static std::vector<Token> tokens;
+static int last_insert, last_bound; // where the cursor was, to tell which way it moves
+
+static int text_width(const string &text) {
+	int width;
+	PangoLayout *layout = gtk_widget_create_pango_layout(view, text.c_str());
+	pango_layout_get_pixel_size(layout, &width, nullptr);
+	g_object_unref(layout);
+	return width;
+}
+
+static void update_tokens() {
+	GtkTextTagTable *tags = gtk_text_buffer_get_tag_table(buffer);
+	for (Token &token : tokens) gtk_text_tag_table_remove(tags, token.tag);
+	tokens.clear();
+	std::vector<string> results = engine_results();
+	for (const Reference &reference : find_references(buffer_text())) {
+		if (reference.target >= reference.line || reference.target >= results.size() || results[reference.target].empty()) continue;
+		GtkTextIter start, end;
+		gtk_text_buffer_get_iter_at_line_index(buffer, &start, reference.line, reference.start);
+		end = start;
+		gtk_text_iter_forward_chars(&end, reference.length);
+		Token token = {gtk_text_iter_get_offset(&start), gtk_text_iter_get_offset(&end), 0, results[reference.target], nullptr};
+		int hidden_width = text_width(string(reference.length, '0')); // letter spacing cannot be negative
+		int length = reference.length, wanted = MIN(text_width(token.answer) + 14, 220);
+		int spacing = (MAX(0, wanted - hidden_width) + length - 1) / length; // whole pixels, as Pango rounds to them
+		token.width = hidden_width + spacing * length;
+		GdkRGBA hidden = {0, 0, 0, 0.0001}; // GTK ignores an alpha of exactly 0
+		token.tag = gtk_text_buffer_create_tag(buffer, nullptr, "letter-spacing", spacing * PANGO_SCALE, "foreground-rgba", &hidden, nullptr);
+		gtk_text_buffer_apply_tag(buffer, token.tag, &start, &end);
+		tokens.push_back(token);
+	}
+	GtkTextIter insert, bound;
+	gtk_text_buffer_get_iter_at_mark(buffer, &insert, gtk_text_buffer_get_insert(buffer));
+	gtk_text_buffer_get_iter_at_mark(buffer, &bound, gtk_text_buffer_get_selection_bound(buffer));
+	last_insert = gtk_text_iter_get_offset(&insert);
+	last_bound = gtk_text_iter_get_offset(&bound);
+	gtk_widget_queue_draw(view);
+}
+
+static void draw_tokens(GtkWidget *widget, GtkSnapshot *snapshot, GdkRGBA accent) {
+	GdkRGBA light = accent, on_accent;
+	light.alpha = 0.18;
+	gdk_rgba_parse(&on_accent, accent.red > 0.5 ? "#1e1e1e" : "#ffffff");
+	GtkTextIter selection_start, selection_end;
+	gtk_text_buffer_get_selection_bounds(buffer, &selection_start, &selection_end);
+	for (const Token &token : tokens) {
+		// Solid when selected, to cover the hidden text, which GTK recolors.
+		bool selected = gtk_text_iter_get_offset(&selection_start) <= token.start && gtk_text_iter_get_offset(&selection_end) >= token.end;
+		GtkTextIter start;
+		GdkRectangle at;
+		gtk_text_buffer_get_iter_at_offset(buffer, &start, token.start);
+		gtk_text_view_get_iter_location(GTK_TEXT_VIEW(widget), &start, &at);
+		graphene_rect_t rect = GRAPHENE_RECT_INIT((float)at.x + 1, (float)at.y, (float)token.width - 2, (float)at.height);
+		GskRoundedRect rounded;
+		gsk_rounded_rect_init_from_rect(&rounded, &rect, 5);
+		gtk_snapshot_push_rounded_clip(snapshot, &rounded);
+		gtk_snapshot_append_color(snapshot, selected ? &accent : &light, &rect);
+		gtk_snapshot_pop(snapshot);
+		draw_text(widget, snapshot, token.answer, at.x + 6, at.y, token.width - 12, PANGO_ALIGN_CENTER, selected ? on_accent : accent);
+	}
+}
+
+// The cursor steps over a token instead of into its hidden text.
+static void on_mark_set(GtkTextBuffer *, GtkTextIter *, GtkTextMark *mark, gpointer) {
+	bool is_insert = mark == gtk_text_buffer_get_insert(buffer);
+	if (!is_insert && mark != gtk_text_buffer_get_selection_bound(buffer)) return;
+	GtkTextIter iter;
+	gtk_text_buffer_get_iter_at_mark(buffer, &iter, mark);
+	int at = gtk_text_iter_get_offset(&iter), &last = is_insert ? last_insert : last_bound;
+	for (const Token &token : tokens) {
+		if (at <= token.start || at >= token.end) continue;
+		gtk_text_iter_set_offset(&iter, last <= token.start ? token.end : token.start);
+		gtk_text_buffer_move_mark(buffer, mark, &iter); // comes back here
+		return;
+	}
+	last = at;
+}
+
+// Selects the token beside the cursor, so that deleting removes all of it.
+static void select_token(bool before) {
+	if (gtk_text_buffer_get_has_selection(buffer)) return;
+	GtkTextIter start = cursor(), end = start;
+	int at = gtk_text_iter_get_offset(&start);
+	for (const Token &token : tokens) {
+		if (at != (before ? token.end : token.start)) continue;
+		gtk_text_iter_set_offset(&start, token.start);
+		gtk_text_iter_set_offset(&end, token.end);
+		gtk_text_buffer_select_range(buffer, &end, &start);
+		return;
+	}
+}
+
 static void sheet_view_snapshot_layer(GtkTextView *text_view, GtkTextViewLayer layer, GtkSnapshot *snapshot) {
-	if (layer != GTK_TEXT_VIEW_LAYER_BELOW_TEXT) return;
 	GtkWidget *widget = GTK_WIDGET(text_view);
 	GdkRectangle visible;
 	gtk_text_view_get_visible_rect(text_view, &visible);
@@ -66,6 +168,7 @@ static void sheet_view_snapshot_layer(GtkTextView *text_view, GtkTextViewLayer l
 	dim = text;
 	dim.alpha = 0.4;
 	gdk_rgba_parse(&accent, text.red > 0.5 ? "#8ab4f8" : "#1a5fb4");
+	if (layer != GTK_TEXT_VIEW_LAYER_BELOW_TEXT) return draw_tokens(widget, snapshot, accent);
 	GdkRGBA tint = text;
 	tint.alpha = 0.04;
 	graphene_rect_t background = GRAPHENE_RECT_INIT((float)column_x, (float)visible.y - 100, (float)column, (float)visible.height + 200);
@@ -121,6 +224,14 @@ static void insert(const string &text) {
 	gtk_text_buffer_end_user_action(buffer);
 }
 
+static void insert_reference(int line) {
+	GtkTextIter start, before;
+	gtk_text_buffer_get_selection_bounds(buffer, &start, nullptr);
+	before = start;
+	bool joins = !gtk_text_iter_starts_line(&start) && gtk_text_iter_backward_char(&before) && g_unichar_isalnum(gtk_text_iter_get_char(&before));
+	insert((joins ? " " : "") + reference_to(buffer_text(), line, gtk_text_iter_get_line(&start)));
+}
+
 // Clicking a result refers to it from the current line. Right-clicking moves
 // there first, so the menu's Copy Result copies the one under the pointer.
 static void on_press(GtkGestureClick *gesture, int, double x, double y, gpointer) {
@@ -133,7 +244,7 @@ static void on_press(GtkGestureClick *gesture, int, double x, double y, gpointer
 	}
 	gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 	GtkTextIter at = cursor();
-	if (line >= 0 && line < gtk_text_iter_get_line(&at)) insert("ans" + std::to_string(line + 1));
+	if (line >= 0 && line < gtk_text_iter_get_line(&at)) insert_reference(line);
 }
 
 static void on_motion(GtkEventControllerMotion *, double x, double y, gpointer) {
@@ -198,8 +309,27 @@ static bool show_completions(bool accept_only_match) {
 	return true;
 }
 
+// Starting a line with an operator continues from the answer above it.
+static bool continue_from_above(gunichar typed) {
+	GtkTextIter start = cursor(), end = start;
+	if (!gtk_text_iter_ends_line(&end) || gtk_text_buffer_get_has_selection(buffer)) return false;
+	gtk_text_iter_set_line_offset(&start, 0);
+	char utf8[7] = {}, *line = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+	g_unichar_to_utf8(typed, utf8);
+	string text = continue_answer(line, gtk_text_iter_get_line(&start), utf8);
+	g_free(line);
+	if (text.empty()) return false;
+	gtk_text_buffer_select_range(buffer, &end, &start);
+	insert(text);
+	gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(view), gtk_text_buffer_get_insert(buffer));
+	return true;
+}
+
 static gboolean on_key(GtkEventControllerKey *, guint key, guint, GdkModifierType state, gpointer) {
 	bool open = gtk_widget_get_visible(completions);
+	if (key == GDK_KEY_BackSpace || key == GDK_KEY_Delete) select_token(key == GDK_KEY_BackSpace);
+	gunichar typed = state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK) ? 0 : gdk_keyval_to_unicode(key);
+	if (g_unichar_isprint(typed) && continue_from_above(typed)) return TRUE;
 	if ((key == GDK_KEY_Tab && !open) || (key == GDK_KEY_space && (state & GDK_CONTROL_MASK))) return show_completions(true);
 	if (!open) return FALSE;
 	GtkListBox *list = GTK_LIST_BOX(completion_list);
@@ -250,15 +380,60 @@ static void open_sheet(const string &name) {
 	gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(view), gtk_text_buffer_get_insert(buffer));
 }
 
-static void on_changed(GtkTextBuffer *, gpointer) {
+
+static void text_changed() {
 	engine_evaluate(buffer_text());
+	update_tokens();
 	if (save_timer) g_source_remove(save_timer);
 	save_timer = g_timeout_add(500, [](gpointer) -> gboolean {
 		save_timer = 0;
 		return save();
 	}, nullptr);
 	if (gtk_widget_get_visible(completions)) g_idle_add_once([](gpointer) { show_completions(false); }, nullptr);
-	gtk_widget_queue_draw(view);
+}
+
+// References follow their lines through each edit. Undo and redo are not user
+// actions here: they restore the references together with the text.
+static bool editing = false, edited;
+static std::vector<int> origins;
+static std::vector<string> results_before;
+
+static void on_begin_action(GtkTextBuffer *, gpointer) {
+	editing = true;
+	edited = false;
+	origins.resize(gtk_text_buffer_get_line_count(buffer));
+	std::iota(origins.begin(), origins.end(), 0);
+	results_before = engine_results();
+}
+
+static void on_insert(GtkTextBuffer *, GtkTextIter *at, char *text, int length, gpointer) {
+	int line = gtk_text_iter_get_line(at);
+	if (editing) track_edit(origins, line, line, gtk_text_iter_starts_line(at), gtk_text_iter_ends_line(at), std::count(text, text + (length < 0 ? strlen(text) : length), '\n'));
+}
+
+static void on_delete(GtkTextBuffer *, GtkTextIter *start, GtkTextIter *end, gpointer) {
+	if (editing) track_edit(origins, gtk_text_iter_get_line(start), gtk_text_iter_get_line(end), gtk_text_iter_starts_line(start), gtk_text_iter_ends_line(end), 0);
+}
+
+static void on_changed(GtkTextBuffer *, gpointer) {
+	edited = true;
+	if (!editing) text_changed();
+}
+
+static void on_end_action(GtkTextBuffer *, gpointer) {
+	if (edited) {
+		auto moved = moved_references(buffer_text(), origins, results_before);
+		for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+			GtkTextIter start, end;
+			gtk_text_buffer_get_iter_at_line_index(buffer, &start, it->first.line, it->first.start);
+			end = start;
+			gtk_text_iter_forward_chars(&end, it->first.length);
+			gtk_text_buffer_delete(buffer, &start, &end);
+			gtk_text_buffer_insert(buffer, &start, it->second.c_str(), -1);
+		}
+	}
+	editing = false;
+	if (edited) text_changed();
 }
 
 static GtkWidget *open_popover(GtkWidget *child) {
@@ -367,6 +542,15 @@ static void action_copy_result(GSimpleAction *, GVariant *, gpointer) {
 	if (!text.empty()) gdk_clipboard_set_text(gtk_widget_get_clipboard(view), text.c_str());
 }
 
+static void action_insert_answer(GSimpleAction *, GVariant *, gpointer) {
+	GtkTextIter start;
+	gtk_text_buffer_get_selection_bounds(buffer, &start, nullptr);
+	std::vector<string> results = engine_results();
+	int line = MIN(gtk_text_iter_get_line(&start), (int)results.size()) - 1;
+	while (line >= 0 && results[line].empty()) line--;
+	if (line >= 0) insert_reference(line);
+}
+
 static void action_example(GSimpleAction *, GVariant *, gpointer) {
 	save();
 	string name = sheet_unique_name("Example");
@@ -413,6 +597,7 @@ static void activate(GtkApplication *app, gpointer) {
 		void (*run)(GSimpleAction *, GVariant *, gpointer);
 	} actions[] = {
 		{"Copy Result", "copy-result", "<Control><Shift>c", action_copy_result},
+		{"Insert Previous Answer", "insert-answer", "<Control>backslash", action_insert_answer},
 		{"New Sheet", "new", "<Control>n", action_new},
 		{"Open Sheet…", "open", "<Control>o", action_open},
 		{"Rename Sheet…", "rename", "F2", action_rename},
@@ -430,7 +615,7 @@ static void activate(GtkApplication *app, gpointer) {
 		string detailed = string("win.") + item.name;
 		const char *keys[] = {item.key, nullptr};
 		if (item.key) gtk_application_set_accels_for_action(app, detailed.c_str(), keys);
-		if (item.label) g_menu_append(item.run == action_copy_result ? menu : sheets, item.label, detailed.c_str());
+		if (item.label) g_menu_append(item.run == action_copy_result || item.run == action_insert_answer ? menu : sheets, item.label, detailed.c_str());
 	}
 	g_menu_append_section(menu, nullptr, G_MENU_MODEL(sheets));
 	gtk_text_view_set_extra_menu(GTK_TEXT_VIEW(view), G_MENU_MODEL(menu));
@@ -448,6 +633,11 @@ static void activate(GtkApplication *app, gpointer) {
 	g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), nullptr);
 	gtk_widget_add_controller(view, keys);
 	g_signal_connect(buffer, "changed", G_CALLBACK(on_changed), nullptr);
+	g_signal_connect(buffer, "begin-user-action", G_CALLBACK(on_begin_action), nullptr);
+	g_signal_connect(buffer, "insert-text", G_CALLBACK(on_insert), nullptr);
+	g_signal_connect(buffer, "delete-range", G_CALLBACK(on_delete), nullptr);
+	g_signal_connect(buffer, "end-user-action", G_CALLBACK(on_end_action), nullptr); // still inside the undo step
+	g_signal_connect(buffer, "mark-set", G_CALLBACK(on_mark_set), nullptr);
 	g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer) -> gboolean {
 		save();
 		return FALSE;
@@ -466,7 +656,7 @@ int main(int argc, char **argv) {
 	engine_start([] {
 		if (!redraw_queued.exchange(true)) g_idle_add_once([](gpointer) {
 			redraw_queued = false;
-			if (view) gtk_widget_queue_draw(view);
+			if (view) update_tokens();
 		}, nullptr);
 	});
 	GtkApplication *app = gtk_application_new("dev.asimpson.reckon", G_APPLICATION_DEFAULT_FLAGS);

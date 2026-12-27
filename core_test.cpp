@@ -1,11 +1,50 @@
-// Evaluates one sheet and compares every answer. Run with `make check`.
+// Evaluates one sheet, comparing every answer, and edits another, checking that
+// references follow their lines. Run with `make check`.
 #include "core.h"
 
+#include <algorithm>
 #include <chrono>
 #include <clocale>
 #include <cstdio>
+#include <numeric>
 #include <thread>
 #include <unistd.h>
+
+// Applies one edit the way the apps do and returns the sheet afterwards.
+static std::string edit(std::string text, size_t start, size_t end, const std::string &inserted, const std::vector<std::string> &results) {
+	auto newlines = [](const std::string &s) { return (size_t)std::count(s.begin(), s.end(), '\n'); };
+	std::vector<int> origins(newlines(text) + 1);
+	std::iota(origins.begin(), origins.end(), 0);
+	track_edit(origins, newlines(text.substr(0, start)), newlines(text.substr(0, end)), start == 0 || text[start - 1] == '\n', end == text.size() || text[end] == '\n', newlines(inserted));
+	text.replace(start, end - start, inserted);
+	auto moved = moved_references(text, origins, results);
+	for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+		size_t at = 0;
+		for (size_t line = 0; line < it->first.line; line++) at = text.find('\n', at) + 1;
+		text.replace(at + it->first.start, it->first.length, it->second);
+	}
+	return text;
+}
+
+static int check_references() {
+	const std::string sheet = "5\n5\nline1 + line2 * 2";
+	const std::vector<std::string> results = {"5", "-7", "-9"};
+	const std::pair<std::string, std::string> cases[] = {
+	    {edit(sheet, 0, 0, "\n", results), "\n5\n5\nline2 + line3 * 2"},           // Enter before line 1
+	    {edit(sheet, 1, 1, "\n", results), "5\n\n5\nline1 + line3 * 2"},           // Enter after line 1
+	    {edit(sheet, 4, 4, "\n", results), "5\n5\n\nline1 + line2 * 2"},          // Enter above the references
+	    {edit(sheet, 0, 2, "", results), "5\n5 + line1 * 2"},                      // delete line 1, not its twin
+	    {edit(sheet, 2, 4, "", results), "5\nline1 + (-7) * 2"},                   // delete line 2: keep its answer
+	    {edit(sheet, 1, 2, "", results), "55\nline1 + (-7) * 2"},                  // join lines 1 and 2
+	    {edit(sheet, 2, 3, "80", results), "5\n80\nline1 + line2 * 2"},            // retype line 2
+	    {edit(sheet, 0, sheet.size(), "1\n2\nline2", results), "1\n2\nline2"},     // paste over everything
+	    {edit("1\n2\nline9 + aline1 + line1x", 0, 0, "\n", results), "\n1\n2\nline9 + aline1 + line1x"},
+	};
+	int failures = 0;
+	for (auto &test : cases)
+		if (test.first != test.second) failures++, printf("references:\n%s\n  expected\n%s\n", test.first.c_str(), test.second.c_str());
+	return failures;
+}
 
 int main() {
 	const std::pair<const char *, const char *> lines[] = {
@@ -15,8 +54,8 @@ int main() {
 	    {"ans^2", "25"},
 	    {"Have fun", ""}, // libqalculate would answer in J·kg
 	    {"Rent for 2 people", ""},
-	    {"ans4 + 1  // comment", "26"},
-	    {"ans99 + 1", ""},
+	    {"line4 + 1  // comment", "26"},
+	    {"line99 + 1", ""},
 	    {"$1,250 * 3", "$3,750.00"},
 	    {"max(100,200)", "200"},
 	    {"rent = $1,000.50", "$1,000.50"},
@@ -37,7 +76,7 @@ int main() {
 	engine_evaluate(sheet);
 	for (int i = 0; i < 1000 && engine_results()[std::size(lines) - 1].empty(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-	int failures = 0;
+	int failures = check_references();
 	auto results = engine_results();
 	for (size_t i = 0; i < std::size(lines); i++)
 		if (results[i] != lines[i].second) failures++, printf("%s\n  expected %s\n  got      %s\n", lines[i].first, lines[i].second, results[i].c_str());

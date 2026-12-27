@@ -33,7 +33,10 @@ make && cp -R Reckon.app /Applications/
 
 ## Use
 
-- `ans` is the answer above and `ans3` is the answer on line 3. Clicking a result inserts its reference. References are line numbers, so name a value (`rent = 1,850`) if you plan to insert lines above it.
+- Click an answer to use it in the line you are on. It appears as a token that shows the answer and updates when the answer changes. Clicking the answer of `rent = 1,850` inserts `rent`.
+- Start a line with `+`, `-`, `*`, `/` or `^` to continue from the answer above.
+- A token is stored as `line3`, the answer on line 3, and you can type that too. Tokens keep pointing at the same line when you add or delete lines above it. If you delete or cut that line, its answer stays behind as a plain number, even if you paste the line back elsewhere. A line can only use answers above it.
+- `ans` is always the answer above.
 - `//` and `#` start comments. Lines that are not math are left alone.
 - `to` or `in` converts: `72 F to C`, `$50 to EUR`, `255 to hex`.
 - Tab completes functions, units and your own names.
@@ -42,12 +45,13 @@ make && cp -R Reckon.app /Applications/
 | | Linux | macOS |
 | --- | --- | --- |
 | Copy Result | Ctrl+Shift+C | ⇧⌘C |
+| Insert Previous Answer | Ctrl+\\ | ⌘\\ |
 | New sheet | Ctrl+N | ⌘N |
 | Open sheet | Ctrl+O | ⌘O, or ⌘1 to ⌘9 |
 | Rename sheet | F2 | ⌘R |
 | Duplicate sheet | Ctrl+Shift+D | ⇧⌘D |
 
-Sheets save themselves as plain text in `~/.local/share/reckon` on Linux and `~/Library/Application Support/Reckon` on macOS. To bring over nascTUI sessions, copy them there and change `.nasc` to `.txt`.
+Sheets save themselves as plain text in `~/.local/share/reckon` on Linux and `~/Library/Application Support/Reckon` on macOS. To bring over nascTUI sessions, copy them there and change `.nasc` to `.txt`. Their `ans3` references become `line3`.
 
 Exchange rates are downloaded when a sheet uses a currency and the saved rates are more than a day old. Nothing else touches the network.
 

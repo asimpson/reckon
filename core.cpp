@@ -21,8 +21,8 @@ namespace fs = std::filesystem;
 
 const char *const example_sheet =
     "2 + 2  // comment\n"
-    "ans * 3  // answer above\n"
-    "ans1 + ans2  // lines 1, 2\n"
+    "line1 * 3  // click an answer to use it\n"
+    "line1 + line2\n"
     "sqrt(16) + 3^2\n"
     "\n"
     "Dinner\n"
@@ -127,7 +127,7 @@ static bool is_math(const string &s) {
 			string word = s.substr(start, i - start);
 			if (is_known(word)) continue;
 			while (isdigit((unsigned char)word.back())) word.pop_back(); // m2
-			if (word == "ans" || !is_known(word)) return false;
+			if (word == "line" || word == "ans" || !is_known(word)) return false;
 		} else {
 			i++;
 		}
@@ -141,6 +141,7 @@ static bool has_currency(const MathStructure &m) {
 		if (has_currency(m[i])) return true;
 	return false;
 }
+
 
 static bool failed() {
 	bool error = false;
@@ -237,6 +238,8 @@ static void load_names() {
 	names = found;
 }
 
+static const std::regex assignment(R"(([A-Za-z_]\w*)\s*:?=(?!=)\s*(.+))");
+
 static void run(std::function<void()> changed) {
 	lconv *locale = localeconv(); // read first, because Calculator resets LC_NUMERIC
 	decimal_point = locale->decimal_point;
@@ -261,7 +264,6 @@ static void run(std::function<void()> changed) {
 	eo.keep_zero_units = false;
 	eo.local_currency_conversion = false; // $5 stays in dollars, whatever the locale
 
-	static const std::regex assignment(R"(([A-Za-z_]\w*)\s*:?=(?!=)\s*(.+))");
 	std::map<string, KnownVariable *> defined;
 	string text;
 	bool checked_rates = false;
@@ -290,8 +292,8 @@ static void run(std::function<void()> changed) {
 			MathStructure answer;
 			if (!expression.empty()) shown = evaluate_line(expression, eo, answer);
 			if (!shown.empty()) {
-				define(defined, "ans" + std::to_string(i + 1), answer);
-				define(defined, "ans", answer);
+				define(defined, "line" + std::to_string(i + 1), answer);
+				define(defined, "ans", answer); // the answer above, as in nascTUI
 				if (!name.empty()) define(defined, name, answer);
 			}
 			bool notify;
@@ -349,6 +351,87 @@ vector<string> engine_completions(const string &prefix) {
 	return found;
 }
 
+// ---- References ----
+
+static vector<string> split_lines(const string &text) {
+	vector<string> lines;
+	size_t start = 0, end;
+	while ((end = text.find('\n', start)) != string::npos) {
+		lines.push_back(text.substr(start, end - start));
+		start = end + 1;
+	}
+	lines.push_back(text.substr(start));
+	return lines;
+}
+
+vector<Reference> find_references(const string &text) {
+	auto is_word = [](unsigned char c) { return isalnum(c) || c == '_'; };
+	vector<Reference> found;
+	vector<string> lines = split_lines(text);
+	for (size_t line = 0; line < lines.size(); line++) {
+		const string &s = lines[line];
+		for (size_t at = 0; (at = s.find("line", at)) != string::npos; at += 4) {
+			size_t end = at + 4;
+			while (end < s.size() && isdigit((unsigned char)s[end])) end++;
+			size_t digits = end - at - 4;
+			if (digits == 0 || digits > 6 || s[at + 4] == '0' || (at > 0 && is_word(s[at - 1])) || (end < s.size() && is_word(s[end]))) continue;
+			found.push_back({line, at, end - at, std::stoul(s.substr(at + 4, digits)) - 1});
+		}
+	}
+	return found;
+}
+
+string reference_to(const string &text, size_t target, size_t from) {
+	vector<string> lines = split_lines(text);
+	string name;
+	for (size_t line = target; line < from && line < lines.size(); line++) {
+		string expression = normalize(lines[line]);
+		std::smatch match;
+		if (!std::regex_match(expression, match, assignment)) continue;
+		if (line == target) name = match[1];
+		else if (match[1] == name) name.clear(); // it means something else by now
+	}
+	return name.empty() ? "line" + std::to_string(target + 1) : name;
+}
+
+string continue_answer(const string &line_text, size_t line, const string &typed) {
+	static const std::set<string> operators = {"+", "-", "*", "/", "^", "×", "÷", "−"};
+	string above = "line" + std::to_string(line);
+	if (typed == "/" && line_text == above + " /") return "//"; // a comment after all
+	std::lock_guard lock(mutex);
+	bool answered = line > 0 && line <= results.size() && !results[line - 1].empty();
+	return answered && line_text.empty() && operators.count(typed) ? above + " " + typed : "";
+}
+
+void track_edit(vector<int> &origins, size_t first, size_t last, bool from_line_start, bool to_line_end, size_t newlines) {
+	vector<int> lines(newlines + 1, -1);
+	if (first == last) lines[from_line_start && !to_line_end ? newlines : 0] = origins[first];
+	else if (!from_line_start) lines.front() = origins[first];
+	else if (!to_line_end) lines.back() = origins[last];
+	origins.erase(origins.begin() + first, origins.begin() + last + 1);
+	origins.insert(origins.begin() + first, lines.begin(), lines.end());
+}
+
+vector<std::pair<Reference, string>> moved_references(const string &text, const vector<int> &origins, const vector<string> &results) {
+	vector<std::pair<Reference, string>> moved;
+	for (const Reference &reference : find_references(text)) {
+		int target = reference.target, line = reference.line < origins.size() ? origins[reference.line] : -1;
+		if (target >= line) continue; // the line is new, or this never referred to anything
+		auto now = std::find(origins.begin(), origins.end(), target);
+		string replacement;
+		if (now != origins.end()) {
+			replacement = "line" + std::to_string(now - origins.begin() + 1);
+		} else if (target < (int)results.size() && !results[target].empty()) {
+			replacement = results[target]; // its line is gone, so keep the answer
+			if (replacement[0] == '-' || replacement.find_first_of("+/^") != string::npos) replacement = "(" + replacement + ")";
+		} else {
+			replacement = "line"; // means nothing, rather than whichever line has that number now
+		}
+		if (now == origins.end() || now - origins.begin() != target) moved.emplace_back(reference, replacement);
+	}
+	return moved;
+}
+
 // ---- Sheets ----
 
 static string sheets_dir;
@@ -374,7 +457,9 @@ vector<string> sheet_list() {
 
 string sheet_load(const string &name) {
 	std::ifstream file(sheet_path(name), std::ios::binary);
-	return string(std::istreambuf_iterator<char>(file), {});
+	string text(std::istreambuf_iterator<char>(file), {});
+	static const std::regex nasc(R"(\bans(\d+)\b)"); // from sheets written in nascTUI
+	return std::regex_replace(text, nasc, "line$1");
 }
 
 bool sheet_save(const string &name, const string &text) {

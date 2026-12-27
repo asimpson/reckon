@@ -14,6 +14,26 @@ std::vector<std::string> engine_results();
 // Functions, variables and units starting with `prefix`, best matches first.
 std::vector<std::string> engine_completions(const std::string &prefix);
 
+// "line3" in a sheet is the answer on line 3, for any line below it. The apps
+// draw it as a token showing that answer, and renumber it as lines come and go.
+struct Reference {
+	size_t line, start, length; // where it is written, in bytes within its line
+	size_t target;              // the line it refers to, counting from 0
+};
+std::vector<Reference> find_references(const std::string &text);
+// What to write on line `from` for the answer on `target`: its name, or "line3".
+std::string reference_to(const std::string &text, size_t target, size_t from);
+// What a line becomes when `typed` starts it with an operator, which continues
+// from the answer above, or "" to type as usual.
+std::string continue_answer(const std::string &line_text, size_t line, const std::string &typed);
+
+// Following lines through edits: start with origins {0, 1, 2, ...}, call
+// track_edit() for each replacement of text from line `first` to line `last`,
+// then apply moved_references() to the edited text from last to first.
+// `results` are the answers from before the edits.
+void track_edit(std::vector<int> &origins, size_t first, size_t last, bool from_line_start, bool to_line_end, size_t newlines);
+std::vector<std::pair<Reference, std::string>> moved_references(const std::string &text, const std::vector<int> &origins, const std::vector<std::string> &results);
+
 extern const char *const example_sheet;
 
 // A sheet is a plain text file, <data dir>/<name>.txt.

@@ -142,6 +142,18 @@ static bool has_currency(const MathStructure &m) {
 	return false;
 }
 
+// "$925 + 1" is $926: a plain number added to money is money too.
+static void add_to_money(MathStructure &sum, const EvaluationOptions &eo) {
+	if (!sum.isAddition() || sum.size() != 2) return;
+	for (size_t i = 0; i < 2; i++) {
+		const MathStructure &money = sum[i];
+		MathStructure unit = money.isMultiplication() && money.size() == 2 && money[0].isNumber() ? money[1] : money;
+		if (!sum[1 - i].isNumber() || !unit.isUnit() || !unit.unit()->isCurrency()) continue;
+		sum[1 - i].multiply(unit);
+		sum.eval(eo);
+		return;
+	}
+}
 
 static bool failed() {
 	bool error = false;
@@ -168,6 +180,7 @@ static string evaluate_line(const string &expression, const EvaluationOptions &e
 
 	CALCULATOR->startControl(1000);
 	answer = CALCULATOR->calculate(CALCULATOR->unlocalizeExpression(value, eo.parse_options), eo);
+	add_to_money(answer, eo);
 	bool timed_out = CALCULATOR->aborted();
 	CALCULATOR->stopControl();
 	if (failed() || timed_out || answer.isAborted()) return "";

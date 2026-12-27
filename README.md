@@ -21,7 +21,7 @@ On NixOS, add this to `configuration.nix`.
 environment.systemPackages = [
   (import (builtins.fetchGit {
     url = "https://github.com/asimpson/reckon.git";
-    ref = "refs/tags/v0.1.1";
+    ref = "refs/tags/v0.1.2";
   }) { inherit pkgs; })
 ];
 ```
@@ -64,7 +64,7 @@ Exchange rates are downloaded when a sheet uses a currency and the saved rates a
 Set the version in `Info.plist` (Nix reads it from there too), commit, then push a matching tag:
 
 ```sh
-git tag v0.1.1 && git push origin v0.1.1
+git tag v0.1.2 && git push origin v0.1.2
 ```
 
 GitHub Actions tests both platforms, signs and notarizes the Mac app, and publishes the release. It needs the repository secrets `DEVELOPER_ID_P12`, `DEVELOPER_ID_P12_PASSWORD`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, and `SPARKLE_PRIVATE_KEY`. The `.p12` and `.p8` are base64. The Sparkle key signs updates and must match `SUPublicEDKey` in `Info.plist`; it is also in the login keychain of the Mac that made it, under the account `reckon`.

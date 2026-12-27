@@ -1,0 +1,93 @@
+name: Release
+
+# Push a tag such as v1.2.0 to test, build, sign, and publish a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  # NixOS builds from the tag, so Linux needs no download, only proof that it builds.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that Info.plist has the tag's version
+        run: grep -F "<key>CFBundleShortVersionString</key><string>${GITHUB_REF_NAME#v}</string>" Info.plist
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          nix_path: nixpkgs=channel:nixos-26.05
+
+      - name: Test
+        run: |
+          locales=$(nix-build '<nixpkgs>' -A glibcLocales --no-out-link)
+          export LOCALE_ARCHIVE="$locales/lib/locale/locale-archive"
+          nix-shell --run "make check"
+
+      - name: Build
+        run: nix-build
+
+  macos:
+    needs: linux
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      PKG_CONFIG: pkg-config --static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build dependencies
+        run: |
+          brew install librsvg libicns pkgconf
+          ./macos-deps.sh
+          echo "PKG_CONFIG_PATH=$PWD/deps/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: make check
+
+      - name: Build
+        run: |
+          make
+          plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" Reckon.app/Contents/Info.plist
+          # A Homebrew library would be missing on other Macs.
+          ! otool -L Reckon.app/Contents/MacOS/Reckon | tail -n +2 | grep -vE '^\s+(/usr/lib|/System)/'
+
+      - name: Sign with Developer ID
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "" "$keychain"
+          echo "$DEVELOPER_ID_P12" | base64 --decode > "$RUNNER_TEMP/devid.p12"
+          security import "$RUNNER_TEMP/devid.p12" -k "$keychain" -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          codesign --force --options runtime --timestamp --sign "Developer ID Application" Reckon.app
+
+      - name: Notarize and staple
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          echo "$ASC_KEY_P8" | base64 --decode > "$RUNNER_TEMP/key.p8"
+          ditto -c -k --keepParent Reckon.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --wait \
+            --key "$RUNNER_TEMP/key.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"
+          xcrun stapler staple Reckon.app
+          spctl --assess --type execute --verbose Reckon.app
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ditto -c -k --keepParent Reckon.app reckon-macos-arm64.zip
+          shasum -a 256 reckon-macos-arm64.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" reckon-macos-arm64.zip SHA256SUMS --title "$GITHUB_REF_NAME" --generate-notes

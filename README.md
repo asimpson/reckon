@@ -13,15 +13,18 @@ tip = 20%                        0.2
 
 ## Install
 
-With Nix, on NixOS or macOS:
+On an Apple silicon Mac with macOS 14 or later, download `reckon-macos-arm64.zip` from [Releases](https://github.com/asimpson/reckon/releases) and move Reckon to Applications.
 
-```sh
-nix-env -i -f .   # on macOS the app lands in ~/.nix-profile/Applications
+On NixOS, add a release to `environment.systemPackages`:
+
+```nix
+(import (builtins.fetchGit {
+  url = "git@github.com:asimpson/reckon.git";
+  ref = "refs/tags/v0.1.0";
+}) { inherit pkgs; })
 ```
 
-On NixOS you can instead add `(import /path/to/reckon { inherit pkgs; })` to `environment.systemPackages`.
-
-With Homebrew on macOS:
+From a checkout, `nix-env -i -f .` works on both. On macOS the app lands in `~/.nix-profile/Applications`. To build on macOS with Homebrew instead:
 
 ```sh
 brew install libqalculate librsvg libicns pkgconf
@@ -47,6 +50,16 @@ make && cp -R Reckon.app /Applications/
 Sheets save themselves as plain text in `~/.local/share/reckon` on Linux and `~/Library/Application Support/Reckon` on macOS. To bring over nascTUI sessions, copy them there and change `.nasc` to `.txt`.
 
 Exchange rates are downloaded when a sheet uses a currency and the saved rates are more than a day old. Nothing else touches the network.
+
+## Release
+
+Set the version in `Info.plist` (Nix reads it from there too), commit, then push a matching tag:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+GitHub Actions tests both platforms, signs and notarizes the Mac app, and publishes the release. It needs the repository secrets `DEVELOPER_ID_P12`, `DEVELOPER_ID_P12_PASSWORD`, `ASC_KEY_ID`, `ASC_ISSUER_ID`, and `ASC_KEY_P8`. The `.p12` and `.p8` are base64.
 
 ## License
 

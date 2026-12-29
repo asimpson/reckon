@@ -2,12 +2,7 @@
 
 A notepad that does math. Type on the left, answers appear on the right, and later lines can use earlier answers. It does what [nascTUI](https://github.com/parnoldx/nascTUI) does, as a native app instead of a TUI.
 
-```
-bill = $86.40                 $86.40
-tip = 20%                        0.2
-(bill + bill * tip) / 3       $34.56
-26.2 miles in km       42.1648128 km
-```
+<img src="screenshot.png" width="792" alt="Reckon on macOS. A sheet named Weekend in Montreal adds up flights, hotel and food, splits the total three ways and converts it to Canadian dollars, with each answer to the right of its line.">
 
 `core.cpp` holds the calculator, built on [libqalculate](https://github.com/Qalculate/libqalculate), and sheet storage. `linux.cpp` is the GTK 4 app and `macos.mm` is the AppKit app. Both call the core directly.
 
